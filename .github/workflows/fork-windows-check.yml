@@ -1,0 +1,42 @@
+name: Windows tests and installer
+on:
+  push:
+    branches: [fork/windows-check]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7.2.0
+        with: { node-version: 22 }
+      - run: npm ci
+        working-directory: apps/desktop
+      - run: npm run build
+        working-directory: apps/desktop
+      - run: cargo test --lib --locked keyboard_target -- --nocapture
+        working-directory: apps/desktop/src-tauri
+      - run: cargo test --lib --locked
+        working-directory: apps/desktop/src-tauri
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PETAL_ALLOW_NO_BACKEND: "1"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: x86_64-pc-windows-msvc }
+      - uses: actions/setup-node@v7.2.0
+        with: { node-version: 22 }
+      - run: npm ci
+        working-directory: apps/desktop
+      - run: npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis
+        working-directory: apps/desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: petal-windows
+          path: apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe

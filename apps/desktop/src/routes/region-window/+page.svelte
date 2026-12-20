@@ -18,6 +18,7 @@
   import { cursorPosition, getCurrentWindow } from '@tauri-apps/api/window';
   import { fly, fade } from 'svelte/transition';
   import CloseButton from '#lib/components/CloseButton.svelte';
+  import FreeTransferButton from '#lib/components/FreeTransferButton.svelte';
   import { enterDuration, exitDuration } from '#lib/motion.js';
   import { session } from '#lib/stores/session.svelte.js';
   import { identityColorCss, identityInkCss } from '#lib/data/identityColor.js';
@@ -96,6 +97,8 @@
   let priority = $state<SharePriority>('automatic');
   let shareAudioEnabled = $state(false);
   let shareAudioAvailable = $state(false);
+  /** Null where the host has no free file transfer. */
+  let freeFileTransfer = $state<boolean | null>(null);
   let drawActive = $state(false);
   let aiChatEnabled = $state(false);
   let aiChatActive = $state(false);
@@ -168,6 +171,7 @@
     controllerName = next.controllerName;
     shareAudioEnabled = next.audioEnabled;
     shareAudioAvailable = next.audioAvailable;
+    freeFileTransfer = next.freeFileTransfer ?? null;
   }
 
   async function seedRegionOptionsState() {
@@ -270,6 +274,23 @@
     }
   }
 
+  async function setRegionFreeFileTransfer(enabled: boolean) {
+    if (!appWindow || optionsPending || !regionWindowLabel) return;
+    optionsPending = true;
+    try {
+      applyRegionOptions(
+        await invoke<RegionViewOptionsState>(COMMANDS.setRegionFreeFileTransfer, {
+          windowLabel: regionWindowLabel,
+          enabled
+        })
+      );
+    } catch (error) {
+      console.error(`set_region_free_file_transfer(${regionWindowLabel}) failed`, error);
+    } finally {
+      optionsPending = false;
+    }
+  }
+
   // Windows per-share capture choices, label-addressed like every other Petal
   // View action. The menu re-fetches them on every open, so a refusal only
   // needs logging.
@@ -337,7 +358,8 @@
       shareAudioAvailable,
       windowsCapture,
       liveAction,
-      liveSlateRemainingS
+      liveSlateRemainingS,
+      freeFileTransfer
     );
     await popupShareOptionsMenu(entries, {
       onPriority: (value) => void setRegionPriority(value),
@@ -348,6 +370,7 @@
       onShareAudio: (enabled) => {
         void setRegionShareAudio(enabled);
       },
+      onFreeFileTransfer: (enabled) => void setRegionFreeFileTransfer(enabled),
       onFps: (fps) => void setRegionShareFps(fps),
       onCursorInVideo: (enabled) => void setRegionShareCursorInVideo(enabled),
       onLiveStream: (action) => {
@@ -690,6 +713,7 @@
             sharePending = false;
             shareAudioEnabled = false;
             shareAudioAvailable = false;
+            if (freeFileTransfer) freeFileTransfer = false;
             drawActive = false;
             aiChatActive = false;
             controllerName = null;
@@ -805,6 +829,14 @@
         >Controlled</span>
       {/if}
       <div class="title-actions">
+        {#if shareActive && freeFileTransfer !== null}
+          <FreeTransferButton
+            size="title"
+            summary={{ shared: 1, enabled: freeFileTransfer ? 1 : 0 }}
+            disabled={optionsPending || placementActive || placementSettlementPending}
+            onToggle={(enabled) => void setRegionFreeFileTransfer(enabled)}
+          />
+        {/if}
         <button
           class="region-options-control"
           data-region-options-control

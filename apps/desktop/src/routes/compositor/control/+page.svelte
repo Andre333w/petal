@@ -6,6 +6,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { page } from '$app/state';
   import { invoke } from '@tauri-apps/api/core';
+  import { fileDropBlockedMessage, fileDropViewerMessage } from '#lib/fileTransfer.js';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { beginCompositorResizeDrag, type CompositorResizeDirection } from '#lib/compositorResize.js';
   import {
@@ -35,7 +36,9 @@
     RemoteControlDraft,
     RemoteControlModifiers,
     RemoteWindowDebugStats,
-    RemoteControlStatus
+    RemoteControlStatus,
+    RemoteFileTransferStatus,
+    RemoteFileDropEvent
   } from '#lib/ipc.js';
   import { session } from '#lib/stores/session.svelte.js';
   import {
@@ -123,6 +126,44 @@
     remoteControlFeedbackTitle(feedbackStatus, feedbackMessage)
   );
   const FEEDBACK_BANNER_MS = 3000;
+  // File transfer (stage 1): one banner line for the drop in flight.
+  let fileDropText = $state<string | null>(null);
+  let fileDropTimer: ReturnType<typeof setTimeout> | undefined;
+  function showFileDrop(text: string | null, sticky = false) {
+    if (fileDropTimer) clearTimeout(fileDropTimer);
+    fileDropTimer = undefined;
+    fileDropText = text;
+    if (text && !sticky) {
+      fileDropTimer = setTimeout(() => {
+        fileDropTimer = undefined;
+        fileDropText = null;
+      }, 4000);
+    }
+  }
+  // Files dropped on this overlay go to the sharer, after their one consent.
+  // Paths stay in this process; only names and sizes reach the host.
+  async function onFilesDropped(paths: string[], x?: number, y?: number) {
+    const blocked = fileDropBlockedMessage(active, grantToken, paths);
+    if (blocked) {
+      showFileDrop(blocked);
+      return;
+    }
+    if (paths.length === 0) return;
+    try {
+      await invoke(COMMANDS.remoteFileDropSend, {
+        windowId,
+        ownerIdentity,
+        grantToken: grantToken ?? undefined,
+        paths,
+        // Where on the remote window the files were dropped; the host maps it
+        // to a folder inside what it shares (or ignores it: Downloads/Petal).
+        x,
+        y
+      });
+    } catch {
+      showFileDrop('Only plain files can be dropped (no folders).');
+    }
+  }
   let overlayWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 0);
   const feedbackShowsLabel = $derived(controlBannerShowsLabel(overlayWidth));
   const feedbackWarning = $derived(
@@ -796,13 +837,43 @@
 
   function invokeClipboardOperation(operation: RemoteClipboardOperation) {
     if (!active) return;
-    const command =
-      operation === 'copy' ? COMMANDS.remoteClipboardCopy : COMMANDS.remoteClipboardPaste;
-    void invoke(command, {
-      windowId,
-      ownerIdentity,
-      grantToken: grantToken ?? undefined
-    }).catch(() => {});
+    const args = { windowId, ownerIdentity, grantToken: grantToken ?? undefined };
+    if (operation === 'copy') {
+      void invoke(COMMANDS.remoteClipboardCopy, args).catch(() => {});
+      return;
+    }
+    void invoke<boolean>(COMMANDS.remoteClipboardPaste, args)
+      .then((handled) => {
+        if (handled === false && active) sendHostPasteChord();
+      })
+      .catch(() => {});
+  }
+
+  // Files copied from this share are still on the host's own clipboard, so a
+  // paste back into it is an ordinary Ctrl+V there: the same four key events a
+  // chord that Petal does not intercept would produce.
+  function sendHostPasteChord() {
+    const chord = [
+      ['Control', 'ControlLeft', 'down', 1],
+      ['v', 'KeyV', 'down', 0],
+      ['v', 'KeyV', 'up', 0],
+      ['Control', 'ControlLeft', 'up', 1]
+    ] as const;
+    chord.forEach(([key, code, action, location], index) => {
+      send({
+        kind: 'key',
+        action,
+        windowId,
+        targetOwnerId: ownerIdentity,
+        seq: nextSeq(),
+        grantToken: grantToken ?? undefined,
+        key,
+        code,
+        repeat: false,
+        location,
+        modifiers: { alt: false, ctrl: index < chord.length - 1, meta: false, shift: false }
+      });
+    });
   }
 
   // #373: the composed result of an IME sequence (CJK, dead keys, emoji
@@ -959,6 +1030,28 @@
     window.addEventListener('focus', onWindowFocus);
     window.addEventListener('blur', onWindowBlur);
     let unlistenRemoteControlStatus: UnlistenFn | undefined;
+    let unlistenFileDrop: UnlistenFn | undefined;
+    let unlistenFileStatus: UnlistenFn | undefined;
+    // The native overlay forwards OLE file drops (windows_compositor.rs
+    // `forward_file_drops`): WebView2's own drag-drop events do not reach
+    // this route while control is active.
+    listen<RemoteFileDropEvent>(EVENTS.remoteFileDrop, (event) => {
+      void onFilesDropped(event.payload.paths, event.payload.x, event.payload.y);
+    })
+      .then((unlisten) => {
+        unlistenFileDrop = unlisten;
+      })
+      .catch(() => {});
+    listen<RemoteFileTransferStatus>(EVENTS.remoteFileTransferStatus, (event) => {
+      if (event.payload.windowId !== windowId) return;
+      if (ownerIdentity && event.payload.peerIdentity !== ownerIdentity) return;
+      const text = fileDropViewerMessage(event.payload);
+      if (text) showFileDrop(text, event.payload.status === 'awaitingConsent' || event.payload.status === 'sending');
+    })
+      .then((unlisten) => {
+        unlistenFileStatus = unlisten;
+      })
+      .catch(() => {});
     controlWindow.__petalRemoteControlSetActive = (value: boolean) => {
         active = value;
         if (!active) grantToken = null;
@@ -1025,6 +1118,8 @@
       window.removeEventListener('blur', onWindowBlur);
       controlOverlay = null;
       unlistenRemoteControlStatus?.();
+      unlistenFileDrop?.();
+      unlistenFileStatus?.();
     };
   });
 
@@ -1035,6 +1130,7 @@
     clearDrawInput();
     clearLocalEcho();
     clearFeedback();
+    showFileDrop(null);
     stopDebugPolling();
   });
 </script>
@@ -1064,6 +1160,11 @@
   {/if}
   {#if showFocusLostCue}
     <div class="focus-lost-hint" role="status" aria-live="polite">Click to resume control</div>
+  {/if}
+  {#if fileDropText && !feedbackLabel}
+    <div class="control-feedback-banner" role="status" aria-live="polite" aria-label={fileDropText}>
+      <span class="control-feedback-detail">{fileDropText}</span>
+    </div>
   {/if}
   {#if feedbackLabel}
     <div

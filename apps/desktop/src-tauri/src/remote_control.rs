@@ -34,6 +34,14 @@ use crate::transport::publisher::RoomConnection;
 
 use crate::remote_control_core::*;
 use crate::remote_control_redundant::{self as redundant, InputBundle, SequencerOutput};
+
+// Dropping files onto a remote share (file transfer, stage 1). A child module
+// so it reuses the grant checks below; see its header for the wire protocol.
+#[path = "remote_control_file_drop.rs"]
+pub mod file_drop;
+// Pulling files from a remote window: a lazy clipboard (see its header).
+#[path = "remote_control_file_pull.rs"]
+pub mod file_pull;
 struct MacPlatformControl;
 
 impl PlatformControl for MacPlatformControl {
@@ -1477,6 +1485,7 @@ fn clear_all_control_caches_with(tap: &dyn input::SessionTapBackend) {
 }
 
 fn clear_all_control_state() {
+    file_drop::clear_all();
     remote_clipboard::clear_pending_copy();
     remote_clipboard::clear_copy_operations();
     remote_clipboard::clear_paste_operations();
@@ -2179,6 +2188,7 @@ fn revoke_controller_input_authority(controller_id: &str, reason: &'static str) 
 }
 
 pub(crate) fn revoke_controller(app: &AppHandle, controller_id: &str, reason: &'static str) {
+    file_drop::clear_for_sender(controller_id);
     remote_clipboard::clear_pending_copy_for_owner(controller_id);
     remote_clipboard::clear_copy_operations_for_sender(controller_id);
     remote_clipboard::clear_paste_operations_for_sender(controller_id);
@@ -2691,6 +2701,10 @@ pub(crate) const CONSENT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) enum ControlConsentPromptKind {
     Control,
     FullControlEscalation,
+    /// One prompt for a whole batch of files dropped by a controller.
+    FileDrop,
+    /// One prompt for a batch of this host's files a controller copied.
+    FilePull,
 }
 
 /// `control-consent-requested` event payload (mirrors
@@ -2707,6 +2721,16 @@ pub(crate) struct ControlConsentRequestedPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_title: Option<String>,
     pub timeout_ms: u64,
+    /// FileDrop only: the batch id the answer refers to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    /// FileDrop only: names and sizes, shown to the sharer, never logged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<crate::remote_file_transfer::DropFile>>,
+    /// FileDrop only: the folder the files will be saved to, shown to the
+    /// sharer in their own prompt (never logged, never sent to the viewer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
 }
 
 #[cfg(target_os = "windows")]
@@ -2905,6 +2929,9 @@ fn park_consent_request(
         controller_name: controller_display_name(state, &controller_id),
         window_title: state.active_share_source_title(window_id),
         timeout_ms: CONSENT_TIMEOUT.as_millis() as u64,
+        operation_id: None,
+        files: None,
+        destination: None,
     };
     let _ = app.emit("control-consent-requested", payload);
     let app_for_timer = app.clone();
@@ -5226,6 +5253,9 @@ fn handle_message(
                             controller_name: controller_display_name(state, &message.controller_id),
                             window_title: state.active_share_source_title(message.window_id),
                             timeout_ms: ESCALATION_TIMEOUT.as_millis() as u64,
+                            operation_id: None,
+                            files: None,
+                            destination: None,
                         };
                         let _ = app.emit("control-consent-requested", payload);
                         let controller_id = message.controller_id.clone();
@@ -5624,31 +5654,73 @@ async fn read_clipboard_stream(
     Some(body)
 }
 
+/// A Copy on a shared screen exists for files only (see
+/// [execute_host_clipboard_copy]): a Windows host, a whole screen (a Petal View
+/// covers only part of one) and a request bound to that exact share.
+#[cfg(target_os = "windows")]
+fn display_copy_is_allowed(state: &SessionState, request: &RemoteClipboardCopyRequest) -> bool {
+    display_copy_request_is_bound(request) && state.active_share_is_full_display(request.window_id)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn display_copy_is_allowed(_state: &SessionState, _request: &RemoteClipboardCopyRequest) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn display_copy_request_is_bound(request: &RemoteClipboardCopyRequest) -> bool {
+    request.target_kind == Some(RemoteControlTargetKind::Display)
+        && request.share_instance_id.as_deref().is_some_and(|id| !id.is_empty())
+}
+
 fn clipboard_copy_message_if_authorized(
     state: &SessionState,
     local_identity: &str,
     trusted_sender: &str,
     request: &RemoteClipboardCopyRequest,
 ) -> Option<RemoteControlMessage> {
-    if request.target_user_id != local_identity
-        || request.controller_id != trusted_sender
-        || !remote_clipboard::operation_id_is_valid(&request.operation_id)
-        || request.grant_token.is_empty()
-        || request.target_kind.is_some() != request.share_instance_id.is_some()
+    // Closed reason codes only (no clipboard content, names or tokens).
+    let refuse = |reason: &str| {
+        log::info!(
+            "remote-control: copy request for window {} refused: {reason}",
+            request.window_id
+        );
+        None
+    };
+    if request.target_user_id != local_identity {
+        return refuse("not-addressed-to-us");
+    }
+    if request.controller_id != trusted_sender {
+        return refuse("sender-mismatch");
+    }
+    if !remote_clipboard::operation_id_is_valid(&request.operation_id) || request.grant_token.is_empty() {
+        return refuse("malformed");
+    }
+    if request.target_kind.is_some() != request.share_instance_id.is_some()
         || request.target_kind == Some(RemoteControlTargetKind::Unknown)
-        || state.active_share_frame(request.window_id).is_none()
-        || active_display_share(state, request.window_id)
     {
-        return None;
+        return refuse("bad-target-envelope");
+    }
+    if state.active_share_frame(request.window_id).is_none() {
+        return refuse("no-active-share");
+    }
+    if active_display_share(state, request.window_id) && !display_copy_is_allowed(state, request) {
+        return refuse("display-share");
     }
     #[cfg(target_os = "windows")]
     if let (Some(target_kind), Some(share_instance_id)) =
         (request.target_kind, request.share_instance_id.as_deref())
     {
         use crate::windows_capture_target::TargetKind;
-        let target = state.control_target_snapshot(request.window_id, share_instance_id)?;
-        if target_kind != RemoteControlTargetKind::Window || target.kind != TargetKind::Window {
-            return None;
+        let Some(target) = state.control_target_snapshot(request.window_id, share_instance_id) else {
+            return refuse("share-instance-mismatch");
+        };
+        let expected = match target.kind {
+            TargetKind::Window => RemoteControlTargetKind::Window,
+            TargetKind::Display => RemoteControlTargetKind::Display,
+        };
+        if target_kind != expected {
+            return refuse("target-kind-mismatch");
         }
     }
     let message = clipboard_key_message(
@@ -5662,7 +5734,10 @@ fn clipboard_copy_message_if_authorized(
         ClipboardShortcut::Copy,
         RemoteControlAction::Down,
     );
-    is_authorized_input(&message).then_some(message)
+    if !is_authorized_input(&message) {
+        return refuse("not-authorized");
+    }
+    Some(message)
 }
 
 #[derive(Debug)]
@@ -5683,18 +5758,41 @@ fn execute_host_clipboard_copy(
     if !generation.is_current() {
         return None;
     }
-    let _clipboard_lock = remote_clipboard::try_clipboard_operation_lock()?;
+    let window_id = message.window_id;
+    let fail = |reason: &str| {
+        log::info!("remote-control: copy for window {window_id} failed: {reason}");
+    };
+    let Some(_clipboard_lock) = remote_clipboard::try_clipboard_operation_lock() else {
+        fail("clipboard-busy");
+        return None;
+    };
     if !remote_clipboard::reserve_copy_operation(
         &message.controller_id,
         &operation_id,
         Instant::now(),
     ) {
+        fail("duplicate-operation");
         return None;
     }
     let clipboard = remote_clipboard::system_clipboard();
-    let before = clipboard.sequence().ok()?;
+    let Ok(before) = clipboard.sequence() else {
+        fail("clipboard-unavailable");
+        return None;
+    };
+    // A screen share sends keys to whatever is in front, so check first that
+    // this is something the controller can see on the shared screen.
+    let display_share = message.target_kind == Some(RemoteControlTargetKind::Display);
+    #[cfg(target_os = "windows")]
+    if display_share && !crate::windows_drop_target::foreground_is_on_display(window_id) {
+        fail("foreground-not-on-shared-display");
+        return None;
+    }
     let deadline = Instant::now() + remote_clipboard::REMOTE_COPY_OBSERVATION_DEADLINE;
-    run_clipboard_shortcut(app, message.clone(), ClipboardShortcut::Copy).ok()?;
+    if let Err(error) = run_clipboard_shortcut(app, message.clone(), ClipboardShortcut::Copy) {
+        let _ = error;
+        fail("shortcut-not-delivered");
+        return None;
+    }
     loop {
         if !generation.is_current() {
             return None;
@@ -5704,7 +5802,41 @@ fn execute_host_clipboard_copy(
             if !is_authorized_input(&message) {
                 return None;
             }
-            let bytes = clipboard.read_transfer_text().ok()?;
+            let bytes = match clipboard.read_transfer_text() {
+                // The text clipboard stays an application-window feature: on a
+                // shared screen the text was copied on the host and stays there.
+                Ok(_) if display_share => {
+                    fail("display-share-text");
+                    return None;
+                }
+                Ok(bytes) => bytes,
+                // Feature 2: copied files become an offer (manifest only; the
+                // sharer is asked at the first paste, not here). Windows hosts only.
+                #[cfg(target_os = "windows")]
+                Err(remote_clipboard::ClipboardError::FileTransfer) => {
+                    if let (Some(paths), Some(token)) =
+                        (remote_clipboard::read_file_list(), message.grant_token.as_deref())
+                    {
+                        file_pull::host_offer_pull(
+                            app,
+                            &message.controller_id,
+                            message.window_id,
+                            token,
+                            &operation_id,
+                            paths,
+                        );
+                    }
+                    return None;
+                }
+                Err(error) => {
+                    fail(match error {
+                        remote_clipboard::ClipboardError::FileTransfer => "file-list-on-non-windows-host",
+                        remote_clipboard::ClipboardError::NoText => "no-text",
+                        _ => "unreadable",
+                    });
+                    return None;
+                }
+            };
             #[cfg(feature = "cockpit-privileged")]
             cockpit_ledger::record_clipboard_replay(
                 message.window_id,
@@ -5721,6 +5853,7 @@ fn execute_host_clipboard_copy(
             });
         }
         if Instant::now() >= deadline {
+            fail("clipboard-unchanged");
             return None;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -6152,6 +6285,18 @@ pub fn start_receiver_for_room(
                     topic,
                     participant_identity,
                 } => {
+                    if topic == crate::remote_file_transfer::REMOTE_FILE_TRANSFER_TOPIC {
+                        if let Some(reader) = reader.take_if(|info| file_drop::stream_meta(info).is_some()) {
+                            file_drop::on_stream_opened(
+                                &app,
+                                &local_identity,
+                                participant_identity.to_string(),
+                                reader,
+                                generation.clone(),
+                            );
+                        }
+                        continue;
+                    }
                     if topic != remote_clipboard::REMOTE_CLIPBOARD_TEXT_TOPIC {
                         continue;
                     }
@@ -6244,6 +6389,7 @@ pub fn start_receiver_for_room(
             }
         }
         if generation.is_current() {
+            file_drop::clear_all();
             remote_clipboard::clear_pending_copy();
             remote_clipboard::clear_copy_operations();
             remote_clipboard::clear_paste_operations();
@@ -6494,6 +6640,7 @@ async fn send_clipboard_text_stream(
 async fn controller_clipboard_target(
     window_id: u32,
     owner_identity: &str,
+    shortcut: ClipboardShortcut,
 ) -> Result<(RemoteControlTargetKind, Option<String>), String> {
     #[cfg(target_os = "macos")]
     {
@@ -6505,6 +6652,7 @@ async fn controller_clipboard_target(
         if target.target_kind != RemoteControlTargetKind::Window {
             return Err("remote clipboard requires an application-window share".to_string());
         }
+        let _ = shortcut;
         return Ok((target.target_kind, target.share_instance_id));
     }
     #[cfg(target_os = "windows")]
@@ -6516,17 +6664,23 @@ async fn controller_clipboard_target(
                 window.window_id == window_id && window.owner_identity == owner_identity && !window.hidden
             })
             .ok_or_else(|| format!("remote window {window_id} is not open"))?;
-        if target.source_kind != crate::transport::publisher::SharedSourceKind::Window {
-            return Err("remote clipboard requires an application-window share".to_string());
-        }
-        return Ok((
-            RemoteControlTargetKind::Window,
-            target.share_instance_id,
-        ));
+        use crate::transport::publisher::SharedSourceKind;
+        // Copy also works on a shared screen, for files only; the host needs
+        // the share instance to accept it.
+        let target_kind = match target.source_kind {
+            SharedSourceKind::Window => RemoteControlTargetKind::Window,
+            SharedSourceKind::Display
+                if shortcut == ClipboardShortcut::Copy && target.share_instance_id.is_some() =>
+            {
+                RemoteControlTargetKind::Display
+            }
+            _ => return Err("remote clipboard requires an application-window share".to_string()),
+        };
+        return Ok((target_kind, target.share_instance_id));
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (window_id, owner_identity);
+        let _ = (window_id, owner_identity, shortcut);
         Err("remote clipboard is unavailable on this platform".to_string())
     }
 }
@@ -6745,7 +6899,7 @@ pub async fn remote_clipboard_copy(
         .filter(|token| !token.is_empty())
         .ok_or_else(|| "remote-control grant is not active".to_string())?;
     let (target_kind, share_instance_id) =
-        controller_clipboard_target(window_id, &target_user_id).await?;
+        controller_clipboard_target(window_id, &target_user_id, ClipboardShortcut::Copy).await?;
     let local_clipboard_sequence = remote_clipboard::system_clipboard()
         .sequence()
         .map_err(|error| error.to_string())?;
@@ -6759,6 +6913,14 @@ pub async fn remote_clipboard_copy(
         local_clipboard_sequence,
         expires_at: now + remote_clipboard::REMOTE_CLIPBOARD_OPERATION_TTL,
     });
+    // Feature 2: if the host's Copy selects files, it may offer a manifest back.
+    file_pull::expect_pull(
+        &operation_id,
+        &target_user_id,
+        window_id,
+        &grant_token,
+        local_clipboard_sequence,
+    );
     let capable_target = share_instance_id.is_some();
     let request = RemoteClipboardCopyRequest {
         v: VERSION,
@@ -6786,13 +6948,16 @@ pub async fn remote_clipboard_copy(
     Ok(())
 }
 
+/// False when nothing was sent because the clipboard holds files copied from this
+/// same share: the overlay then forwards Ctrl+V as ordinary keys and the host,
+/// which still has those files on its own clipboard, pastes them itself.
 #[tauri::command]
 pub async fn remote_clipboard_paste(
     app: AppHandle,
     window_id: u32,
     owner_identity: Option<String>,
     grant_token: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (publisher, controller_id, target_user_id) =
         viewer_channel(&app, window_id, owner_identity.as_deref())?;
     #[cfg(not(feature = "cockpit-privileged"))]
@@ -6800,10 +6965,14 @@ pub async fn remote_clipboard_paste(
     let grant_token = grant_token
         .filter(|token| !token.is_empty())
         .ok_or_else(|| "remote-control grant is not active".to_string())?;
-    let _ = controller_clipboard_target(window_id, &target_user_id).await?;
-    let bytes = remote_clipboard::system_clipboard()
-        .read_transfer_text()
-        .map_err(|error| error.to_string())?;
+    let contents = remote_clipboard::system_clipboard().read_transfer_text();
+    if matches!(contents, Err(remote_clipboard::ClipboardError::FileTransfer))
+        && file_pull::offer_came_from(&target_user_id, window_id)
+    {
+        return Ok(false);
+    }
+    let _ = controller_clipboard_target(window_id, &target_user_id, ClipboardShortcut::Paste).await?;
+    let bytes = contents.map_err(|error| error.to_string())?;
     // The stream protocol is intentionally independent of Copy. A fresh ID
     // is generated for every user Paste, regardless of any prior Copy.
     let operation_id = remote_clipboard::new_operation_id().map_err(|error| error.to_string())?;
@@ -6818,7 +6987,8 @@ pub async fn remote_clipboard_paste(
         grant_token,
         bytes,
     )
-    .await
+    .await?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -23113,6 +23283,8 @@ mod tests {
         remote_control: String,
         #[serde(rename = "remoteClipboardText")]
         remote_clipboard_text: String,
+        #[serde(rename = "remoteFileTransfer")]
+        remote_file_transfer: String,
     }
 
     fn contract_fixture() -> ContractFixture {
@@ -23926,6 +24098,10 @@ mod tests {
             remote_clipboard::REMOTE_CLIPBOARD_TEXT_TOPIC,
             fixture.topics.remote_clipboard_text
         );
+        assert_eq!(
+            crate::remote_file_transfer::REMOTE_FILE_TRANSFER_TOPIC,
+            fixture.topics.remote_file_transfer
+        );
         assert_eq!(fixture.remote_clipboard_messages.len(), 2);
         for entry in &fixture.remote_clipboard_messages {
             let object = entry
@@ -24000,6 +24176,28 @@ mod tests {
             name: String::new(),
             encryption_type: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_copy_on_a_shared_screen_must_name_that_exact_display_share() {
+        let request = |kind: Option<&str>, instance: Option<&str>| {
+            let mut value = serde_json::json!({
+                "v": VERSION, "kind": "copy", "targetUserId": "host", "controllerId": "c",
+                "windowId": 42, "seq": 1, "grantToken": "0123456789abcdef0123456789abcdef",
+                "operationId": "0123456789abcdef0123456789abcdef",
+            });
+            if let Some(kind) = kind {
+                value["targetKind"] = kind.into();
+            }
+            if let Some(instance) = instance {
+                value["shareInstanceId"] = instance.into();
+            }
+            parse_clipboard_copy_request(&serde_json::to_vec(&value).unwrap()).unwrap()
+        };
+        assert!(display_copy_request_is_bound(&request(Some("display"), Some("share-42"))));
+        assert!(!display_copy_request_is_bound(&request(None, None)), "legacy copy stays refused");
+        assert!(!display_copy_request_is_bound(&request(Some("window"), Some("share-42"))));
+        assert!(!display_copy_request_is_bound(&request(Some("display"), Some(""))));
     }
 
     #[test]
@@ -24708,6 +24906,48 @@ mod tests {
                 "reliable",
                 "targetParticipant",
                 "authenticatedRemoteControlGrant",
+            ),
+            (
+                "fileDropRequest",
+                "reliable",
+                "host",
+                "authenticatedRemoteControlGrant",
+            ),
+            (
+                "fileDropAnswer",
+                "reliable",
+                "controller",
+                "authenticatedHost",
+            ),
+            (
+                "fileDropStream",
+                "reliable",
+                "host",
+                "authenticatedRemoteControlGrant",
+            ),
+            (
+                "filePullOffer",
+                "reliable",
+                "controller",
+                "authenticatedHost",
+            ),
+            (
+                "filePullFetch",
+                "reliable",
+                "host",
+                "authenticatedRemoteControlGrant",
+            ),
+            (
+                "filePullRevoke",
+                "reliable",
+                "host",
+                "authenticatedRemoteControlGrant",
+            ),
+            (
+                "filePullStream",
+                "reliable",
+                "controller",
+                "authenticatedHost",
             ),
             (
                 "redundantInputBundle",

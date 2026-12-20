@@ -1229,6 +1229,11 @@ longer only refused, but it also moves nothing and asks nobody:
 4. `revoke` (controller → host, JSON, same attributes; body `{operationId}`)
    is sent when the controller's clipboard no longer holds the offer.
 
+5. `cancel` (controller → host, same attributes as `fetch`, body
+   `{operationId, index}`) is sent when the paste lets go of a file before
+   its end, or its read failed or timed out; the host stops that file's
+   stream. An older host ignores the kind and sends the rest as before.
+
 After each dropped file the host sends `result` (host → viewer, JSON, only a
 `kind` attribute; body `{operationId, index, saved, reason?}` with a closed
 reason code such as `size-mismatch`, `write-failed`, `no-free-name` or
@@ -1284,7 +1289,7 @@ Transport policy is authoritative in the contract fixture:
 | `fileDropRequest`, `fileDropStream` | reliable | host | active remote-control grant |
 | `fileDropAnswer`, `fileDropResult` | reliable | controller | authenticated host |
 | `filePullOffer`, `filePullStream` | reliable | controller | authenticated host |
-| `filePullFetch`, `filePullRevoke` | reliable | host | active remote-control grant |
+| `filePullFetch`, `filePullRevoke`, `filePullCancel` | reliable | host | active remote-control grant |
 | `inputBundle` (redundant input, below) | lossy | host | authenticated controller |
 
 The exact machine-readable matrix is

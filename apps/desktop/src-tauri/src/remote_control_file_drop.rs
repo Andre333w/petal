@@ -45,6 +45,8 @@ const KIND_RESULT: &str = "result";
 pub(super) const KIND_OFFER: &str = "offer";
 pub(super) const KIND_FETCH: &str = "fetch";
 pub(super) const KIND_REVOKE: &str = "revoke";
+/// controller -> host: a paste let go of a pulled file; stop sending it.
+pub(super) const KIND_CANCEL: &str = "cancel";
 pub(super) const JSON_MIME: &str = "application/json";
 pub(super) const FILE_MIME: &str = "application/octet-stream";
 /// Ceiling for the JSON request/answer bodies (100 names of <= 255 bytes fit).
@@ -310,6 +312,9 @@ pub(crate) enum StreamMeta {
         grant_token: String,
         declared: usize,
     },
+    Cancel {
+        declared: usize,
+    },
     File {
         operation_id: String,
         index: usize,
@@ -344,7 +349,7 @@ pub(crate) fn stream_meta(info: &livekit::ByteStreamInfo) -> Option<StreamMeta> 
                 declared,
             })
         }
-        KIND_OFFER | KIND_FETCH | KIND_REVOKE => {
+        KIND_OFFER | KIND_FETCH | KIND_REVOKE | KIND_CANCEL => {
             if info.mime_type != JSON_MIME || attrs.len() != 3 {
                 return None;
             }
@@ -368,6 +373,7 @@ pub(crate) fn stream_meta(info: &livekit::ByteStreamInfo) -> Option<StreamMeta> 
                     grant_token,
                     declared,
                 },
+                KIND_CANCEL => StreamMeta::Cancel { declared },
                 _ => StreamMeta::Revoke {
                     window_id,
                     grant_token,
@@ -527,6 +533,14 @@ pub(crate) fn on_stream_opened(
                         grant_token,
                         &body,
                     );
+                }
+            }
+            StreamMeta::Cancel { declared } => {
+                let Some(body) = read_small_body(reader, declared).await else {
+                    return;
+                };
+                if generation.is_current() {
+                    super::file_pull::host_on_cancel(&sender_identity, &body);
                 }
             }
             StreamMeta::Revoke { declared, .. } => {
@@ -1590,6 +1604,7 @@ pub(super) fn known_reason(reason: Option<&str>) -> &'static str {
         Some("too-many-files") => "too-many-files",
         Some("duplicate-name") => "duplicate-name",
         Some("not-a-file") => "not-a-file",
+        Some("cancelled") => "cancelled",
         Some(code) if code.starts_with("name-") => "bad-name",
         _ => "refused",
     }

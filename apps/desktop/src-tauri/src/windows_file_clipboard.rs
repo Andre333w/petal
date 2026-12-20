@@ -223,6 +223,43 @@ fn clear_if_ours(data: &IDataObject) {
     }
 }
 
+/// The offer we last put on the clipboard and the clipboard's sequence number
+/// right after: any later change (a local Copy) moves the number on.
+fn published() -> &'static Mutex<Option<(String, u32)>> {
+    static P: OnceLock<Mutex<Option<(String, u32)>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(None))
+}
+
+/// Is the clipboard still exactly the manifest of `offer_id` we published?
+/// Checked from any thread, without waiting for the ownership poll.
+pub(crate) fn still_published(offer_id: &str) -> bool {
+    let current = clipboard_win::seq_num().map(|seq| seq.get());
+    published_matches(
+        published().lock().unwrap_or_else(|e| e.into_inner()).as_ref(),
+        offer_id,
+        current,
+    )
+}
+
+fn published_matches(published: Option<&(String, u32)>, offer_id: &str, current: Option<u32>) -> bool {
+    matches!((published, current), (Some((id, seq)), Some(now)) if id == offer_id && *seq == now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::published_matches;
+
+    #[test]
+    fn only_the_untouched_published_offer_counts_as_ours() {
+        let p = ("op".to_string(), 7);
+        assert!(published_matches(Some(&p), "op", Some(7)));
+        assert!(!published_matches(Some(&p), "op", Some(8)), "a local Copy since");
+        assert!(!published_matches(Some(&p), "other", Some(7)));
+        assert!(!published_matches(None, "op", Some(7)));
+        assert!(!published_matches(Some(&p), "op", None));
+    }
+}
+
 fn set_clipboard(
     files: &[DropFile],
     offer_id: &str,
@@ -241,6 +278,8 @@ fn set_clipboard(
     .into();
     for attempt in 0..SET_CLIPBOARD_ATTEMPTS {
         if unsafe { OleSetClipboard(&data) }.is_ok() {
+            *published().lock().unwrap_or_else(|e| e.into_inner()) =
+                clipboard_win::seq_num().map(|seq| (offer_id.to_string(), seq.get()));
             return Ok(data);
         }
         if attempt + 1 < SET_CLIPBOARD_ATTEMPTS {
@@ -438,7 +477,7 @@ impl ChunkSource for PullSource {
     }
 
     fn cancel(&mut self) {
-        file_pull::cancel_fetch(self.index);
+        file_pull::cancel_fetch(&self.app, &self.offer_id, self.index);
         self.rx = None;
     }
 }

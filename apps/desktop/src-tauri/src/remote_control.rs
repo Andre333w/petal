@@ -24956,6 +24956,12 @@ mod tests {
                 "authenticatedHost",
             ),
             (
+                "filePullCancel",
+                "reliable",
+                "host",
+                "authenticatedRemoteControlGrant",
+            ),
+            (
                 "redundantInputBundle",
                 "lossy",
                 "host",

@@ -583,7 +583,9 @@ impl<S: ChunkSource> FetchStream<S> {
 
 impl<S: ChunkSource> Drop for FetchStream<S> {
     fn drop(&mut self) {
-        if self.started && self.failed.is_none() && self.delivered < self.size {
+        // Released before the end, after a refusal or after a timeout alike:
+        // free the read and tell the host to stop sending the rest.
+        if self.started && self.delivered < self.size {
             self.source.cancel();
         }
     }
@@ -1070,6 +1072,28 @@ mod tests {
         assert_eq!(s.read(&mut [0u8; 2]), Ok(2));
         drop(s);
         assert_eq!(*log.lock().unwrap(), vec!["start", "cancel"]);
+    }
+
+    #[test]
+    fn a_timed_out_or_broken_read_still_releases_its_request() {
+        let src = script(vec![]);
+        let log = src.log.clone();
+        let mut s = FetchStream::new(src, 10);
+        assert_eq!(s.read(&mut [0u8; 4]), Err(ReadFailure::TimedOut));
+        drop(s);
+        assert_eq!(*log.lock().unwrap(), vec!["start", "cancel"], "timed out");
+        let src = script(vec![SourceEvent::Chunk(b"ab".to_vec()), SourceEvent::End]);
+        let log = src.log.clone();
+        let mut s = FetchStream::new(src, 10);
+        assert_eq!(drain(&mut s), Err(ReadFailure::SizeMismatch));
+        drop(s);
+        assert_eq!(*log.lock().unwrap(), vec!["start", "cancel"], "short stream");
+        let src = script(vec![SourceEvent::Chunk(b"abc".to_vec())]);
+        let log = src.log.clone();
+        let mut s = FetchStream::new(src, 3);
+        assert_eq!(drain(&mut s).map(|v| v.len()), Ok(3));
+        drop(s);
+        assert_eq!(*log.lock().unwrap(), vec!["start"], "complete: nothing to cancel");
     }
 
     #[test]

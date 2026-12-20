@@ -30,7 +30,7 @@
 use std::path::PathBuf;
 
 #[cfg(target_os = "windows")]
-use super::file_drop::KIND_FETCH;
+use super::file_drop::{KIND_CANCEL, KIND_FETCH};
 use super::file_drop::{
     self, DropAnswer, FileDropStatus, PendingDrop, PendingKind, CHUNK_IDLE_TIMEOUT, JSON_MIME,
     KIND_OFFER, KIND_REVOKE, MAX_CONTROL_BODY_BYTES,
@@ -463,8 +463,11 @@ fn spawn_send(
     let controller_id = controller_id.to_string();
     let grant_token = grant_token.to_string();
     let operation_id = operation_id.to_string();
+    // A new read of this file starts clean, whatever an older paste cancelled.
+    let key = (controller_id.clone(), operation_id.clone(), index);
+    cancelled_sends().lock_unpoisoned().remove(&key);
     tauri::async_runtime::spawn(async move {
-        if let Err(reason) = file_drop::send_file_stream(
+        let result = file_drop::send_file_stream(
             &app,
             &controller_id,
             &grant_token,
@@ -472,10 +475,18 @@ fn spawn_send(
             index,
             &path,
             size,
-            &|| still_allowed(&app, &controller_id, window_id, &grant_token),
+            &|| {
+                still_allowed(&app, &controller_id, window_id, &grant_token).or_else(|| {
+                    cancelled_sends()
+                        .lock_unpoisoned()
+                        .contains(&key)
+                        .then_some("cancelled")
+                })
+            },
         )
-        .await
-        {
+        .await;
+        cancelled_sends().lock_unpoisoned().remove(&key);
+        if let Err(reason) = result {
             log::info!("file-transfer: sending file {index} of an offer failed: {reason}");
             let _ = file_drop::send_answer_for(
                 &app,
@@ -488,6 +499,26 @@ fn spawn_send(
             .await;
         }
     });
+}
+
+/// Pulled files whose paste let go before the end: (controller, offer, index).
+fn cancelled_sends() -> &'static Mutex<std::collections::HashSet<(String, String, usize)>> {
+    static M: OnceLock<Mutex<std::collections::HashSet<(String, String, usize)>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Host: the controller's paste let go of a file; its stream stops.
+pub(super) fn host_on_cancel(sender: &str, body: &[u8]) {
+    let Ok(cancel) = serde_json::from_slice::<FetchBody>(body) else {
+        return;
+    };
+    if !rft::operation_id_is_valid(&cancel.operation_id) {
+        return;
+    }
+    let mut set = cancelled_sends().lock_unpoisoned();
+    if set.len() < 1024 {
+        set.insert((sender.to_string(), cancel.operation_id, cancel.index));
+    }
 }
 
 /// May a pulled file still flow to this controller? Revoking control (or the
@@ -693,7 +724,13 @@ pub(super) fn offer_came_from(owner: &str, window_id: u32) -> bool {
     controller_offers()
         .lock_unpoisoned()
         .current(Instant::now())
-        .is_some_and(|offer| offer.owner == owner && offer.window_id == window_id)
+        .is_some_and(|offer| {
+            offer.owner == owner
+                && offer.window_id == window_id
+                // Still OUR object on the clipboard: a newer local Copy of other
+                // files must never make the host paste its old ones.
+                && crate::windows_file_clipboard::still_published(&offer.operation_id)
+        })
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -792,10 +829,42 @@ pub(crate) fn start_fetch(
     Ok(rx)
 }
 
-/// The paste target let go of the stream before the end.
+/// The paste target let go of the stream before the end (or the read failed):
+/// free that read and ask the host to stop sending the rest of the file.
 #[cfg(target_os = "windows")]
-pub(crate) fn cancel_fetch(index: usize) {
-    let _ = controller_offers().lock_unpoisoned().cancel_slot(index);
+pub(crate) fn cancel_fetch(app: &AppHandle, operation_id: &str, index: usize) {
+    let offer = {
+        let mut offers = controller_offers().lock_unpoisoned();
+        let offer = offers
+            .current(Instant::now())
+            .filter(|o| o.operation_id == operation_id)
+            .cloned();
+        if offer.is_some() {
+            let _ = offers.cancel_slot(index);
+        }
+        offer
+    };
+    let Some(offer) = offer else {
+        return;
+    };
+    let Ok(body) = serde_json::to_vec(&FetchBody {
+        operation_id: operation_id.to_string(),
+        index,
+    }) else {
+        return;
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = send_json_stream(
+            &app,
+            &offer.owner,
+            KIND_CANCEL,
+            offer.window_id,
+            &offer.grant_token,
+            body,
+        )
+        .await;
+    });
 }
 
 /// Is this incoming file stream the answer to a read waiting on our clipboard?

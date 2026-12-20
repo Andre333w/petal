@@ -2086,6 +2086,12 @@
       "authority": "authenticatedHost"
     },
     {
+      "packet": "filePullCancel",
+      "reliability": "reliable",
+      "destination": "host",
+      "authority": "authenticatedRemoteControlGrant"
+    },
+    {
       "packet": "redundantInputBundle",
       "reliability": "lossy",
       "destination": "host",

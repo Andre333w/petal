@@ -196,6 +196,21 @@ enabled*.
   application's reachable in-window context menu, toolbar, or dropdown for
   both operations; mixing its Copy with Petal keyboard Paste overwrites B from
   A. Browser peers do not implement the native clipboard extension.
+- **Native file drop is a consented, one-way A→B extension.** Files dropped
+  on a controlled remote window reach the sharer only when (1) the controller
+  holds the active grant and token for that shared window, checked again at
+  approval and for every file stream, (2) the sharer approves the whole listed
+  batch once in the consent panel (a 30 s timeout denies; nothing is
+  pre-trusted), and (3) every name passes the remote-name policy
+  (`remote_file_transfer.rs`: single plain component, no separators, `..`,
+  `:`/ADS, control characters, reserved device names; never rewritten) and
+  every stream delivers exactly its declared size within the count/size caps.
+  The host writes into `Downloads/Petal` through a temporary file and a
+  no-overwrite link, so a drop can neither leave that folder nor replace an
+  existing file, and it never opens or runs what it received. Revoking the
+  grant or leaving the room forgets pending and accepted batches. Names, paths
+  and contents are not logged or sent in status/telemetry (counts and closed
+  reason codes only); the LiveKit SFU can still read the transport.
 
 ## What is NOT enforced (known gaps)
 

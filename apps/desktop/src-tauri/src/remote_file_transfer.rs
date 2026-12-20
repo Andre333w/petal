@@ -128,7 +128,10 @@ pub(crate) fn validate_remote_file_name(name: &str) -> Result<&str, FileTransfer
         return Err(FileTransferError::NameHasTrailingDotOrSpace);
     }
     let stem = name.split('.').next().unwrap_or("").trim_end();
-    if WINDOWS_RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+    if WINDOWS_RESERVED
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(stem))
+    {
         return Err(FileTransferError::NameReservedOnWindows);
     }
     Ok(name)
@@ -205,7 +208,10 @@ pub(crate) struct IncomingFile {
 
 impl IncomingFile {
     pub(crate) fn new(declared: u64) -> Self {
-        Self { declared, received: 0 }
+        Self {
+            declared,
+            received: 0,
+        }
     }
 
     pub(crate) fn accept_chunk(&mut self, len: usize) -> Result<(), FileTransferError> {
@@ -237,14 +243,24 @@ mod tests {
             operation_id: OP.to_string(),
             files: files
                 .iter()
-                .map(|(n, s)| DropFile { name: (*n).to_string(), size: *s })
+                .map(|(n, s)| DropFile {
+                    name: (*n).to_string(),
+                    size: *s,
+                })
                 .collect(),
         }
     }
 
     #[test]
     fn plain_names_are_accepted_unchanged() {
-        for name in ["raport.pdf", "zdjęcie 1.jpg", ".gitignore", "a", "archiwum.tar.gz", "Ünïcødé ✓.txt"] {
+        for name in [
+            "raport.pdf",
+            "zdjęcie 1.jpg",
+            ".gitignore",
+            "a",
+            "archiwum.tar.gz",
+            "Ünïcødé ✓.txt",
+        ] {
             assert_eq!(validate_remote_file_name(name), Ok(name), "{name}");
         }
     }
@@ -274,21 +290,40 @@ mod tests {
         for (name, want) in cases {
             assert_eq!(validate_remote_file_name(name), Err(*want), "{name:?}");
         }
-        assert_eq!(validate_remote_file_name(&"x".repeat(256)), Err(NameTooLong));
-        assert_eq!(validate_remote_file_name(&"x".repeat(255)).map(str::len), Ok(255));
+        assert_eq!(
+            validate_remote_file_name(&"x".repeat(256)),
+            Err(NameTooLong)
+        );
+        assert_eq!(
+            validate_remote_file_name(&"x".repeat(255)).map(str::len),
+            Ok(255)
+        );
     }
 
     #[test]
     fn request_limits_and_duplicates() {
         use FileTransferError::*;
-        assert_eq!(validate_drop_request(&req(&[("a.txt", 3), ("b.txt", 4)])), Ok(7));
+        assert_eq!(
+            validate_drop_request(&req(&[("a.txt", 3), ("b.txt", 4)])),
+            Ok(7)
+        );
         assert_eq!(validate_drop_request(&req(&[])), Err(NoFiles));
-        assert_eq!(validate_drop_request(&req(&[("a.txt", MAX_FILE_BYTES + 1)])), Err(FileTooLarge));
-        assert_eq!(validate_drop_request(&req(&[("A.txt", 1), ("a.TXT", 1)])), Err(DuplicateName));
-        let many: Vec<(String, u64)> = (0..=MAX_FILES_PER_REQUEST).map(|i| (format!("f{i}"), 1)).collect();
+        assert_eq!(
+            validate_drop_request(&req(&[("a.txt", MAX_FILE_BYTES + 1)])),
+            Err(FileTooLarge)
+        );
+        assert_eq!(
+            validate_drop_request(&req(&[("A.txt", 1), ("a.TXT", 1)])),
+            Err(DuplicateName)
+        );
+        let many: Vec<(String, u64)> = (0..=MAX_FILES_PER_REQUEST)
+            .map(|i| (format!("f{i}"), 1))
+            .collect();
         let many_ref: Vec<(&str, u64)> = many.iter().map(|(n, s)| (n.as_str(), *s)).collect();
         assert_eq!(validate_drop_request(&req(&many_ref)), Err(TooManyFiles));
-        let big: Vec<(String, u64)> = (0..5).map(|i| (format!("big{i}"), MAX_FILE_BYTES)).collect();
+        let big: Vec<(String, u64)> = (0..5)
+            .map(|i| (format!("big{i}"), MAX_FILE_BYTES))
+            .collect();
         let big_ref: Vec<(&str, u64)> = big.iter().map(|(n, s)| (n.as_str(), *s)).collect();
         assert_eq!(validate_drop_request(&req(&big_ref)), Err(RequestTooLarge));
         let mut bad = req(&[("a", 1)]);
@@ -303,21 +338,44 @@ mod tests {
     fn destination_never_leaves_dir_and_numbers_collisions() {
         let dir = Path::new("dest");
         let taken = |p: &Path| p == dir.join("raport.pdf") || p == dir.join("raport (2).pdf");
-        assert_eq!(unique_destination(dir, "raport.pdf", taken), Ok(dir.join("raport (3).pdf")));
-        assert_eq!(unique_destination(dir, "nowy.txt", taken), Ok(dir.join("nowy.txt")));
-        assert_eq!(unique_destination(dir, ".env", |p| p == dir.join(".env")), Ok(dir.join(".env (2)")));
-        assert_eq!(unique_destination(dir, "../x", |_| false), Err(FileTransferError::NameHasSeparator));
-        assert_eq!(unique_destination(dir, "a", |_| true), Err(FileTransferError::NoFreeName));
+        assert_eq!(
+            unique_destination(dir, "raport.pdf", taken),
+            Ok(dir.join("raport (3).pdf"))
+        );
+        assert_eq!(
+            unique_destination(dir, "nowy.txt", taken),
+            Ok(dir.join("nowy.txt"))
+        );
+        assert_eq!(
+            unique_destination(dir, ".env", |p| p == dir.join(".env")),
+            Ok(dir.join(".env (2)"))
+        );
+        assert_eq!(
+            unique_destination(dir, "../x", |_| false),
+            Err(FileTransferError::NameHasSeparator)
+        );
+        assert_eq!(
+            unique_destination(dir, "a", |_| true),
+            Err(FileTransferError::NoFreeName)
+        );
     }
 
     #[test]
     fn stream_must_match_declared_size() {
         let mut f = IncomingFile::new(10);
         assert_eq!(f.accept_chunk(4), Ok(()));
-        assert_eq!(f.finish(), Err(FileTransferError::SizeMismatch), "short stream");
+        assert_eq!(
+            f.finish(),
+            Err(FileTransferError::SizeMismatch),
+            "short stream"
+        );
         assert_eq!(f.accept_chunk(6), Ok(()));
         assert_eq!(f.finish(), Ok(10));
-        assert_eq!(f.accept_chunk(1), Err(FileTransferError::SizeMismatch), "overflow cut at first excess chunk");
+        assert_eq!(
+            f.accept_chunk(1),
+            Err(FileTransferError::SizeMismatch),
+            "overflow cut at first excess chunk"
+        );
         assert_eq!(IncomingFile::new(0).finish(), Ok(0));
     }
 
@@ -325,8 +383,14 @@ mod tests {
     fn request_round_trips_as_camel_case_json() {
         let r = req(&[("a.txt", 3)]);
         let json = serde_json::to_string(&r).unwrap();
-        assert_eq!(json, format!(r#"{{"operationId":"{OP}","files":[{{"name":"a.txt","size":3}}]}}"#));
+        assert_eq!(
+            json,
+            format!(r#"{{"operationId":"{OP}","files":[{{"name":"a.txt","size":3}}]}}"#)
+        );
         assert_eq!(serde_json::from_str::<DropRequest>(&json).unwrap(), r);
-        assert_eq!(FileTransferError::NameHasSeparator.code(), "name-has-separator");
+        assert_eq!(
+            FileTransferError::NameHasSeparator.code(),
+            "name-has-separator"
+        );
     }
 }

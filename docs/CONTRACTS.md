@@ -16,7 +16,8 @@ petal-contracts.json` is the authoritative reader list.
 
 The fixture's `topics` key pins every LiveKit data-channel topic Petal uses:
 `petal.telepointer`, `petal.remote-control`,
-`petal.remote-control.clipboard-text`, `petal.viewer-demand`,
+`petal.remote-control.clipboard-text`, `petal.remote-control.file-transfer`,
+`petal.viewer-demand`,
 `petal.pipeline-stats`, `petal.latency-probe`, `petal.draw`, `petal.ai-chat`,
 plus the `plugin/` **prefix** (`topics.pluginPrefix`) reserved for the plugin
 bus (see "Plugin bus" under Data-Channel Wire Formats).
@@ -1161,6 +1162,37 @@ Native desktop clients add one plain-text clipboard extension without changing
   `kind: "text"` remains for IME/composed input and existing harness behavior;
   it is not the native clipboard Paste route.
 
+#### Native file-drop extension (file transfer, stage 1)
+
+Native desktop clients may drop local files onto a remote share. Everything
+rides targeted reliable LiveKit byte streams on
+`petal.remote-control.file-transfer`; the stream attribute `kind` selects the
+step and every other attribute set is exact:
+
+- `request` (controller → host, MIME `application/json`, 1–65,536 bytes,
+  attributes `kind`, `windowId`, `grantToken`): `{operationId, files: [{name,
+  size}]}` with a 32-lowercase-hex `operationId`, 1–100 files, ≤ 512 MiB per
+  file, ≤ 2 GiB per request, names that are a single plain path component
+  (no separators, `..`, `:`, control characters, Windows reserved names or
+  trailing dot/space; case-insensitive duplicates refused). Names are never
+  rewritten: an invalid name refuses the whole request.
+- The host checks the active remote-control grant, then asks its user ONCE
+  for the whole list (consent prompt kind `fileDrop`, 30 s, timeout denies).
+- `answer` (host → controller, MIME `application/json`, attribute `kind`
+  only): `{operationId, accepted, reason?}`; `reason` is a closed code
+  (`consent-denied`, `consent-timed-out`, `not-authorized`, `no-destination`,
+  `too-many-pending`, or a request-validation code).
+- `file` (controller → host, MIME `application/octet-stream`, attributes
+  `kind`, `operationId`, `index`, `grantToken`): one stream per accepted file,
+  `total_length` equal to the declared size and delivered exactly. Each index
+  is accepted once; the grant is re-checked per stream.
+- The host writes to `Downloads/Petal` through a temporary file and a
+  no-overwrite placement (`name (2).ext` on collision). Names, paths and
+  contents are never logged or sent in status/telemetry; only counts and
+  closed reason codes are.
+
+Browser peers do not implement this extension and ignore the topic.
+
 The machine-readable contract entries are `remoteClipboardMessages`,
 `remoteClipboardStreams`, `topics.remoteClipboardText`, and the added
 `copyRequest`/`clipboardTextStream` policy entries in
@@ -1178,6 +1210,8 @@ Transport policy is authoritative in the contract fixture:
 | discrete scroll, key, text | reliable | host | authenticated controller |
 | `copyRequest` | reliable | host | authenticated controller |
 | `clipboardTextStream` | reliable | one targeted native participant | active remote-control grant |
+| `fileDropRequest`, `fileDropStream` | reliable | host | active remote-control grant |
+| `fileDropAnswer` | reliable | controller | authenticated host |
 | `inputBundle` (redundant input, below) | lossy | host | authenticated controller |
 
 The exact machine-readable matrix is

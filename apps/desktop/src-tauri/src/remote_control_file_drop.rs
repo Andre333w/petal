@@ -1,0 +1,1252 @@
+//! Drop files onto a remote share (file transfer, stage 1): the wiring between
+//! the pure rules in [crate::remote_file_transfer] and the room.
+//!
+//! Wire protocol, all on the byte-stream topic
+//! [rft::REMOTE_FILE_TRANSFER_TOPIC], told apart by the `kind` attribute:
+//!
+//! 1. viewer -> host `request`: JSON [DropRequest] (names + sizes), with
+//!    `windowId` and the viewer's active remote-control `grantToken`.
+//! 2. host -> viewer `answer`: JSON [DropAnswer]. The host asks its user ONCE
+//!    per request, with the whole list, in the control-consent panel
+//!    ([ControlConsentPromptKind::FileDrop]). A 30 s timeout denies.
+//! 3. viewer -> host `file`: one stream per accepted file (`operationId`,
+//!    `index`, `grantToken`), exactly the declared size.
+//!
+//! Every host step re-checks that the sender still holds the control grant
+//! for the shared window. Files land in the host's Downloads/Petal through a
+//! temporary file and a no-overwrite link, under a name from
+//! [rft::unique_destination]; the remote name is never joined unchecked.
+//! Logs carry counts and closed reason codes only, never names or paths.
+
+use std::path::PathBuf;
+
+use livekit::StreamWriter;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::*;
+use crate::remote_file_transfer::{
+    self as rft, DropFile, DropRequest, FileTransferError, IncomingFile,
+};
+
+const KIND_REQUEST: &str = "request";
+const KIND_ANSWER: &str = "answer";
+const KIND_FILE: &str = "file";
+const JSON_MIME: &str = "application/json";
+const FILE_MIME: &str = "application/octet-stream";
+/// Ceiling for the JSON request/answer bodies (100 names of <= 255 bytes fit).
+const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
+/// How long an approved batch may take to arrive before the host forgets it.
+const ACCEPTED_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long the viewer keeps a request it has not heard back about.
+const OUTGOING_TTL: Duration = Duration::from_secs(60);
+/// One stream may stall this long between chunks before the host gives up.
+const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Files share the reliable channel with clicks and keys: send in small
+/// chunks with a short pause so input is never stuck behind a large file.
+const CHUNK_BYTES: usize = 64 * 1024;
+const CHUNK_PAUSE: Duration = Duration::from_millis(4);
+pub(crate) const FILE_DROP_STATUS_EVENT: &str = "remote-file-transfer-status";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DropAnswer {
+    pub(crate) operation_id: String,
+    pub(crate) accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+}
+
+/// Status for the local UI on either side. Counts and reason codes only.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FileDropStatus {
+    pub(crate) role: &'static str,
+    pub(crate) window_id: u32,
+    pub(crate) peer_identity: String,
+    pub(crate) operation_id: String,
+    pub(crate) status: &'static str,
+    pub(crate) file_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<&'static str>,
+}
+
+#[derive(Debug)]
+struct PendingDrop {
+    sender: String,
+    window_id: u32,
+    grant_token: String,
+    files: Vec<DropFile>,
+    deadline: Instant,
+}
+
+#[derive(Debug)]
+struct AcceptedDrop {
+    sender: String,
+    window_id: u32,
+    grant_token: String,
+    files: Vec<DropFile>,
+    /// None = not started, Some(false) = in flight, Some(true) = saved/failed.
+    progress: Vec<Option<bool>>,
+    saved: usize,
+    dest_dir: PathBuf,
+    expires: Instant,
+}
+
+#[derive(Debug)]
+struct OutgoingDrop {
+    target: String,
+    window_id: u32,
+    grant_token: String,
+    paths: Vec<PathBuf>,
+    sizes: Vec<u64>,
+    created: Instant,
+}
+
+fn pending() -> &'static Mutex<HashMap<String, PendingDrop>> {
+    static M: OnceLock<Mutex<HashMap<String, PendingDrop>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn accepted() -> &'static Mutex<HashMap<String, AcceptedDrop>> {
+    static M: OnceLock<Mutex<HashMap<String, AcceptedDrop>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn outgoing() -> &'static Mutex<HashMap<String, OutgoingDrop>> {
+    static M: OnceLock<Mutex<HashMap<String, OutgoingDrop>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Room left / all grants dropped: forget every batch on both sides.
+pub(crate) fn clear_all() {
+    pending().lock_unpoisoned().clear();
+    accepted().lock_unpoisoned().clear();
+    outgoing().lock_unpoisoned().clear();
+}
+
+/// A controller lost its grant or left: its batches die with it.
+pub(crate) fn clear_for_sender(controller_id: &str) {
+    pending()
+        .lock_unpoisoned()
+        .retain(|_, p| p.sender != controller_id);
+    accepted()
+        .lock_unpoisoned()
+        .retain(|_, a| a.sender != controller_id);
+}
+
+fn new_operation_id() -> Result<String, String> {
+    remote_clipboard::new_operation_id().map_err(|error| error.to_string())
+}
+
+// ---------------------------------------------------------------- stream meta
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StreamMeta {
+    Request {
+        window_id: u32,
+        grant_token: String,
+        declared: usize,
+    },
+    Answer {
+        declared: usize,
+    },
+    File {
+        operation_id: String,
+        index: usize,
+        grant_token: String,
+        declared: u64,
+    },
+}
+
+/// Parse and bound the stream header. Anything unexpected is dropped unread.
+pub(crate) fn stream_meta(info: &livekit::ByteStreamInfo) -> Option<StreamMeta> {
+    if info.topic != rft::REMOTE_FILE_TRANSFER_TOPIC {
+        return None;
+    }
+    let total = info.total_length?;
+    let attrs = &info.attributes;
+    match attrs.get("kind")?.as_str() {
+        KIND_REQUEST => {
+            if info.mime_type != JSON_MIME || attrs.len() != 3 {
+                return None;
+            }
+            let declared = usize::try_from(total).ok()?;
+            if !(1..=MAX_CONTROL_BODY_BYTES).contains(&declared) {
+                return None;
+            }
+            let grant_token = attrs.get("grantToken")?.clone();
+            if grant_token.is_empty() {
+                return None;
+            }
+            Some(StreamMeta::Request {
+                window_id: attrs.get("windowId")?.parse().ok()?,
+                grant_token,
+                declared,
+            })
+        }
+        KIND_ANSWER => {
+            if info.mime_type != JSON_MIME || attrs.len() != 1 {
+                return None;
+            }
+            let declared = usize::try_from(total).ok()?;
+            if !(1..=MAX_CONTROL_BODY_BYTES).contains(&declared) {
+                return None;
+            }
+            Some(StreamMeta::Answer { declared })
+        }
+        KIND_FILE => {
+            if info.mime_type != FILE_MIME || attrs.len() != 4 {
+                return None;
+            }
+            let operation_id = attrs.get("operationId")?.clone();
+            if !rft::operation_id_is_valid(&operation_id) || total > rft::MAX_FILE_BYTES {
+                return None;
+            }
+            let grant_token = attrs.get("grantToken")?.clone();
+            if grant_token.is_empty() {
+                return None;
+            }
+            Some(StreamMeta::File {
+                operation_id,
+                index: attrs.get("index")?.parse().ok()?,
+                grant_token,
+                declared: total,
+            })
+        }
+        _ => None,
+    }
+}
+
+async fn read_small_body(
+    mut reader: livekit::ByteStreamReader,
+    declared: usize,
+) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + CHUNK_IDLE_TIMEOUT;
+    let mut body = Vec::with_capacity(declared);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let Some(chunk) = tokio::time::timeout(remaining, reader.next()).await.ok()? else {
+            break;
+        };
+        let chunk = chunk.ok()?;
+        if body.len() + chunk.len() > declared {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    (body.len() == declared).then_some(body)
+}
+
+/// Entry point from the room receiver for every stream on our topic.
+pub(crate) fn on_stream_opened(
+    app: &AppHandle,
+    local_identity: &str,
+    sender_identity: String,
+    reader: livekit::ByteStreamReader,
+    generation: RoomGeneration,
+) {
+    let Some(meta) = stream_meta(reader.info()) else {
+        return;
+    };
+    let app = app.clone();
+    let local_identity = local_identity.to_string();
+    tauri::async_runtime::spawn(async move {
+        match meta {
+            StreamMeta::Request {
+                window_id,
+                grant_token,
+                declared,
+            } => {
+                let Some(body) = read_small_body(reader, declared).await else {
+                    return;
+                };
+                if generation.is_current() {
+                    host_on_request(
+                        &app,
+                        &local_identity,
+                        &sender_identity,
+                        window_id,
+                        grant_token,
+                        &body,
+                    );
+                }
+            }
+            StreamMeta::Answer { declared } => {
+                let Some(body) = read_small_body(reader, declared).await else {
+                    return;
+                };
+                if generation.is_current() {
+                    viewer_on_answer(&app, &sender_identity, &body);
+                }
+            }
+            StreamMeta::File {
+                operation_id,
+                index,
+                grant_token,
+                declared,
+            } => {
+                host_on_file(
+                    &app,
+                    &local_identity,
+                    &sender_identity,
+                    operation_id,
+                    index,
+                    grant_token,
+                    declared,
+                    reader,
+                    generation,
+                )
+                .await;
+            }
+        }
+    });
+}
+
+// ------------------------------------------------------------------- host side
+
+/// Does sender still hold the active control grant for this shared window?
+fn sender_holds_grant(
+    state: &SessionState,
+    local_identity: &str,
+    sender: &str,
+    window_id: u32,
+    grant_token: &str,
+) -> bool {
+    if state.active_share_frame(window_id).is_none()
+        || !state.remote_control_allowed()
+        || !state.share_allows_remote_control(window_id)
+        || !requester_is_present_in_room(state, sender)
+    {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    let envelope = state
+        .active_window_control_envelope(window_id)
+        .map(|(kind, instance)| (Some(kind), Some(instance)))
+        .unwrap_or((None, None));
+    #[cfg(not(target_os = "windows"))]
+    let envelope = (None, None);
+    let probe = clipboard_key_message(
+        local_identity,
+        sender,
+        window_id,
+        now_ms(),
+        grant_token,
+        envelope.0,
+        envelope.1,
+        ClipboardShortcut::Paste,
+        RemoteControlAction::Down,
+    );
+    is_authorized_input(&probe)
+}
+
+fn emit_status(app: &AppHandle, status: FileDropStatus) {
+    let _ = app.emit(FILE_DROP_STATUS_EVENT, status);
+}
+
+fn host_on_request(
+    app: &AppHandle,
+    local_identity: &str,
+    sender: &str,
+    window_id: u32,
+    grant_token: String,
+    body: &[u8],
+) {
+    let Some(state) = app.try_state::<SessionState>() else {
+        return;
+    };
+    let state = state.inner();
+    let Ok(request) = serde_json::from_slice::<DropRequest>(body) else {
+        log::info!("file-transfer: dropped malformed drop request");
+        return;
+    };
+    let operation_id = request.operation_id.clone();
+    let refuse = |reason: &'static str| {
+        log::info!("file-transfer: refused drop request for window {window_id}: {reason}");
+        let app = app.clone();
+        let sender = sender.to_string();
+        let operation_id = operation_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = send_answer(&app, &sender, &operation_id, false, Some(reason)).await;
+        });
+    };
+    if let Err(error) = rft::validate_drop_request(&request) {
+        if request.operation_id.len() == rft::FILE_TRANSFER_OPERATION_ID_HEX_LENGTH
+            && rft::operation_id_is_valid(&request.operation_id)
+        {
+            refuse(error.code());
+        }
+        return;
+    }
+    if !sender_holds_grant(state, local_identity, sender, window_id, &grant_token) {
+        refuse("not-authorized");
+        return;
+    }
+    let now = Instant::now();
+    {
+        let mut map = pending().lock_unpoisoned();
+        map.retain(|_, p| p.deadline > now);
+        if map.contains_key(&operation_id)
+            || accepted().lock_unpoisoned().contains_key(&operation_id)
+        {
+            return;
+        }
+        if map.values().filter(|p| p.sender == sender).count() >= 3 {
+            drop(map);
+            refuse("too-many-pending");
+            return;
+        }
+        map.insert(
+            operation_id.clone(),
+            PendingDrop {
+                sender: sender.to_string(),
+                window_id,
+                grant_token,
+                files: request.files.clone(),
+                deadline: now + CONSENT_TIMEOUT,
+            },
+        );
+    }
+    log::info!(
+        "file-transfer: drop request ({} file(s)) for window {window_id}; asking the sharer",
+        request.files.len()
+    );
+    let payload = ControlConsentRequestedPayload {
+        kind: ControlConsentPromptKind::FileDrop,
+        window_id,
+        controller_id: sender.to_string(),
+        controller_name: controller_display_name(state, sender),
+        window_title: state.active_share_source_title(window_id),
+        timeout_ms: CONSENT_TIMEOUT.as_millis() as u64,
+        operation_id: Some(operation_id.clone()),
+        files: Some(request.files),
+    };
+    let _ = app.emit("control-consent-requested", payload);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(CONSENT_TIMEOUT).await;
+        if pending().lock_unpoisoned().get(&operation_id).is_some() {
+            answer_file_drop_inner(&app, &operation_id, false, "consent-timed-out").await;
+        }
+    });
+}
+
+async fn send_answer(
+    app: &AppHandle,
+    target: &str,
+    operation_id: &str,
+    accepted: bool,
+    reason: Option<&str>,
+) -> Result<(), String> {
+    let state = app
+        .try_state::<SessionState>()
+        .ok_or("session state is not available")?;
+    let (connection, _) = state
+        .inner()
+        .control_channel_snapshot()
+        .ok_or("not in a room")?;
+    let body = serde_json::to_vec(&DropAnswer {
+        operation_id: operation_id.to_string(),
+        accepted,
+        reason: reason.map(str::to_string),
+    })
+    .map_err(|error| error.to_string())?;
+    let mut attributes = HashMap::new();
+    attributes.insert("kind".to_string(), KIND_ANSWER.to_string());
+    let options = livekit::StreamByteOptions {
+        topic: rft::REMOTE_FILE_TRANSFER_TOPIC.to_string(),
+        attributes,
+        destination_identities: vec![livekit::prelude::ParticipantIdentity(target.to_string())],
+        id: None,
+        mime_type: Some(JSON_MIME.to_string()),
+        name: Some(String::new()),
+        total_length: Some(body.len() as u64),
+    };
+    connection
+        .room()
+        .local_participant()
+        .send_bytes(body, options)
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("publish file-drop answer: {error}"))
+}
+
+fn downloads_petal_dir(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().download_dir().ok()?.join("Petal");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+async fn answer_file_drop_inner(
+    app: &AppHandle,
+    operation_id: &str,
+    approve: bool,
+    deny_reason: &'static str,
+) -> bool {
+    let Some(request) = pending().lock_unpoisoned().remove(operation_id) else {
+        return false;
+    };
+    let status = |status: &'static str, reason: Option<&'static str>| FileDropStatus {
+        role: "host",
+        window_id: request.window_id,
+        peer_identity: request.sender.clone(),
+        operation_id: operation_id.to_string(),
+        status,
+        file_count: request.files.len(),
+        reason,
+    };
+    if !approve {
+        log::info!(
+            "file-transfer: drop request for window {} denied ({deny_reason})",
+            request.window_id
+        );
+        let _ = send_answer(app, &request.sender, operation_id, false, Some(deny_reason)).await;
+        emit_status(app, status("denied", Some(deny_reason)));
+        return true;
+    }
+    let Some(state) = app.try_state::<SessionState>() else {
+        return false;
+    };
+    let Some((_, local_identity)) = state.inner().control_channel_snapshot() else {
+        return false;
+    };
+    if !sender_holds_grant(
+        state.inner(),
+        &local_identity,
+        &request.sender,
+        request.window_id,
+        &request.grant_token,
+    ) {
+        let _ = send_answer(
+            app,
+            &request.sender,
+            operation_id,
+            false,
+            Some("not-authorized"),
+        )
+        .await;
+        emit_status(app, status("failed", Some("not-authorized")));
+        return false;
+    }
+    let Some(dest_dir) = downloads_petal_dir(app) else {
+        let _ = send_answer(
+            app,
+            &request.sender,
+            operation_id,
+            false,
+            Some("no-destination"),
+        )
+        .await;
+        emit_status(app, status("failed", Some("no-destination")));
+        return false;
+    };
+    let count = request.files.len();
+    accepted().lock_unpoisoned().insert(
+        operation_id.to_string(),
+        AcceptedDrop {
+            sender: request.sender.clone(),
+            window_id: request.window_id,
+            grant_token: request.grant_token.clone(),
+            progress: vec![None; count],
+            files: request.files.clone(),
+            saved: 0,
+            dest_dir,
+            expires: Instant::now() + ACCEPTED_TTL,
+        },
+    );
+    log::info!(
+        "file-transfer: drop request for window {} approved ({count} file(s))",
+        request.window_id
+    );
+    let _ = send_answer(app, &request.sender, operation_id, true, None).await;
+    emit_status(app, status("receiving", None));
+    true
+}
+
+/// Claim slot `index` of an accepted batch for one incoming stream.
+fn claim_file(
+    operation_id: &str,
+    sender: &str,
+    index: usize,
+    grant_token: &str,
+    declared: u64,
+) -> Result<(u32, DropFile, PathBuf), FileTransferError> {
+    let now = Instant::now();
+    let mut map = accepted().lock_unpoisoned();
+    map.retain(|_, a| a.expires > now);
+    let batch = map
+        .get_mut(operation_id)
+        .ok_or(FileTransferError::UnknownFile)?;
+    if batch.sender != sender || batch.grant_token != grant_token {
+        return Err(FileTransferError::UnknownFile);
+    }
+    let file = batch
+        .files
+        .get(index)
+        .ok_or(FileTransferError::UnknownFile)?
+        .clone();
+    if batch.progress[index].is_some() {
+        return Err(FileTransferError::UnknownFile);
+    }
+    if file.size != declared {
+        return Err(FileTransferError::SizeMismatch);
+    }
+    batch.progress[index] = Some(false);
+    Ok((batch.window_id, file, batch.dest_dir.clone()))
+}
+
+/// Mark slot done; returns (saved, total, finished) for the batch.
+fn finish_file(operation_id: &str, index: usize, saved: bool) -> Option<(usize, usize, bool)> {
+    let mut map = accepted().lock_unpoisoned();
+    let batch = map.get_mut(operation_id)?;
+    batch.progress[index] = Some(true);
+    if saved {
+        batch.saved += 1;
+    }
+    let done = batch.progress.iter().all(|p| *p == Some(true));
+    let result = (batch.saved, batch.files.len(), done);
+    if done {
+        map.remove(operation_id);
+    }
+    Some(result)
+}
+
+/// Move the finished temp file to a free name without ever overwriting.
+fn place_without_overwrite(
+    temp: &std::path::Path,
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<PathBuf, FileTransferError> {
+    for _ in 0..8 {
+        let dest = rft::unique_destination(dir, name, |p| p.exists())?;
+        match std::fs::hard_link(temp, &dest) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(temp);
+                return Ok(dest);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // No hard links (e.g. FAT): exclusive create + copy.
+                let mut out = match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&dest)
+                {
+                    Ok(out) => out,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => return Err(FileTransferError::NoFreeName),
+                };
+                let mut input =
+                    std::fs::File::open(temp).map_err(|_| FileTransferError::NoFreeName)?;
+                if std::io::copy(&mut input, &mut out).is_err() {
+                    drop(out);
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(FileTransferError::NoFreeName);
+                }
+                let _ = std::fs::remove_file(temp);
+                return Ok(dest);
+            }
+        }
+    }
+    Err(FileTransferError::NoFreeName)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn host_on_file(
+    app: &AppHandle,
+    local_identity: &str,
+    sender: &str,
+    operation_id: String,
+    index: usize,
+    grant_token: String,
+    declared: u64,
+    mut reader: livekit::ByteStreamReader,
+    generation: RoomGeneration,
+) {
+    let (window_id, file, dest_dir) =
+        match claim_file(&operation_id, sender, index, &grant_token, declared) {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                log::info!(
+                    "file-transfer: dropped incoming file stream: {}",
+                    error.code()
+                );
+                return;
+            }
+        };
+    let Some(state) = app.try_state::<SessionState>() else {
+        return;
+    };
+    if !generation.is_current()
+        || !sender_holds_grant(
+            state.inner(),
+            local_identity,
+            sender,
+            window_id,
+            &grant_token,
+        )
+    {
+        let _ = finish_file(&operation_id, index, false);
+        log::info!("file-transfer: dropped incoming file stream: not-authorized");
+        return;
+    }
+    let temp = dest_dir.join(format!(".petal-incoming-{operation_id}-{index}.part"));
+    let result: Result<(), FileTransferError> = async {
+        let mut out = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .await
+            .map_err(|_| FileTransferError::NoFreeName)?;
+        let mut accounting = IncomingFile::new(declared);
+        loop {
+            let next = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, reader.next())
+                .await
+                .map_err(|_| FileTransferError::SizeMismatch)?;
+            let Some(chunk) = next else { break };
+            let chunk = chunk.map_err(|_| FileTransferError::SizeMismatch)?;
+            accounting.accept_chunk(chunk.len())?;
+            out.write_all(&chunk)
+                .await
+                .map_err(|_| FileTransferError::NoFreeName)?;
+        }
+        accounting.finish()?;
+        out.flush()
+            .await
+            .map_err(|_| FileTransferError::NoFreeName)?;
+        Ok(())
+    }
+    .await;
+    let placed = result.and_then(|()| {
+        if !generation.is_current() {
+            return Err(FileTransferError::UnknownFile);
+        }
+        place_without_overwrite(&temp, &dest_dir, &file.name)
+    });
+    let _ = std::fs::remove_file(&temp);
+    let saved = placed.is_ok();
+    if let Err(error) = &placed {
+        log::info!(
+            "file-transfer: incoming file {index} of a batch failed: {}",
+            error.code()
+        );
+    }
+    if let Some((saved_count, total, done)) = finish_file(&operation_id, index, saved) {
+        if done {
+            log::info!("file-transfer: batch for window {window_id} finished, {saved_count}/{total} file(s) saved");
+            emit_status(
+                app,
+                FileDropStatus {
+                    role: "host",
+                    window_id,
+                    peer_identity: sender.to_string(),
+                    operation_id: operation_id.clone(),
+                    status: if saved_count == total {
+                        "saved"
+                    } else {
+                        "partial"
+                    },
+                    file_count: saved_count,
+                    reason: None,
+                },
+            );
+        }
+    }
+}
+
+/// Sharer answers the one prompt for a whole drop request.
+#[tauri::command]
+pub async fn remote_control_answer_file_drop(
+    app: AppHandle,
+    operation_id: String,
+    approve: bool,
+) -> bool {
+    answer_file_drop_inner(&app, &operation_id, approve, "consent-denied").await
+}
+
+// ----------------------------------------------------------------- viewer side
+
+/// Local files dropped on the control overlay of a remote window. Builds the
+/// manifest (plain files only), asks the host once and returns the
+/// operation id; the bytes follow only after the host's approval.
+#[tauri::command]
+pub async fn remote_file_drop_send(
+    app: AppHandle,
+    window_id: u32,
+    owner_identity: Option<String>,
+    grant_token: Option<String>,
+    paths: Vec<String>,
+) -> Result<String, String> {
+    let (connection, _controller_id, target) =
+        viewer_channel(&app, window_id, owner_identity.as_deref())?;
+    let grant_token = grant_token
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| "remote-control grant is not active".to_string())?;
+    let mut files = Vec::with_capacity(paths.len());
+    let mut local = Vec::with_capacity(paths.len());
+    let mut sizes = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let path = PathBuf::from(raw);
+        let meta = tokio::fs::metadata(&path)
+            .await
+            .map_err(|_| "unreadable".to_string())?;
+        if !meta.is_file() {
+            return Err("not-a-file".to_string());
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "name-not-unicode".to_string())?
+            .to_string();
+        files.push(DropFile {
+            name,
+            size: meta.len(),
+        });
+        sizes.push(meta.len());
+        local.push(path);
+    }
+    let operation_id = new_operation_id()?;
+    let request = DropRequest {
+        operation_id: operation_id.clone(),
+        files,
+    };
+    rft::validate_drop_request(&request).map_err(|error| error.code().to_string())?;
+    let body = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
+    if body.len() > MAX_CONTROL_BODY_BYTES {
+        return Err(FileTransferError::TooManyFiles.code().to_string());
+    }
+    {
+        let mut map = outgoing().lock_unpoisoned();
+        let now = Instant::now();
+        map.retain(|_, o| now.duration_since(o.created) < OUTGOING_TTL);
+        map.insert(
+            operation_id.clone(),
+            OutgoingDrop {
+                target: target.clone(),
+                window_id,
+                grant_token: grant_token.clone(),
+                paths: local,
+                sizes,
+                created: now,
+            },
+        );
+    }
+    let mut attributes = HashMap::new();
+    attributes.insert("kind".to_string(), KIND_REQUEST.to_string());
+    attributes.insert("windowId".to_string(), window_id.to_string());
+    attributes.insert("grantToken".to_string(), grant_token);
+    let options = livekit::StreamByteOptions {
+        topic: rft::REMOTE_FILE_TRANSFER_TOPIC.to_string(),
+        attributes,
+        destination_identities: vec![livekit::prelude::ParticipantIdentity(target.clone())],
+        id: None,
+        mime_type: Some(JSON_MIME.to_string()),
+        name: Some(String::new()),
+        total_length: Some(body.len() as u64),
+    };
+    if let Err(error) = connection
+        .room()
+        .local_participant()
+        .send_bytes(body, options)
+        .await
+    {
+        outgoing().lock_unpoisoned().remove(&operation_id);
+        return Err(format!("publish file-drop request: {error}"));
+    }
+    log::info!(
+        "file-transfer: drop request ({} file(s)) sent for window {window_id}",
+        request.files.len()
+    );
+    emit_status(
+        &app,
+        FileDropStatus {
+            role: "viewer",
+            window_id,
+            peer_identity: target,
+            operation_id: operation_id.clone(),
+            status: "awaitingConsent",
+            file_count: request.files.len(),
+            reason: None,
+        },
+    );
+    Ok(operation_id)
+}
+
+/// Reason codes a host may send back; anything else is shown as "failed".
+fn known_reason(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("consent-denied") => "consent-denied",
+        Some("consent-timed-out") => "consent-timed-out",
+        Some("not-authorized") => "not-authorized",
+        Some("no-destination") => "no-destination",
+        Some("too-many-pending") => "too-many-pending",
+        _ => "refused",
+    }
+}
+
+fn viewer_on_answer(app: &AppHandle, sender: &str, body: &[u8]) {
+    let Ok(answer) = serde_json::from_slice::<DropAnswer>(body) else {
+        return;
+    };
+    let Some(batch) = ({
+        let mut map = outgoing().lock_unpoisoned();
+        match map.get(&answer.operation_id) {
+            Some(o) if o.target == sender => map.remove(&answer.operation_id),
+            _ => None,
+        }
+    }) else {
+        return;
+    };
+    let status =
+        |status: &'static str, reason: Option<&'static str>, count: usize| FileDropStatus {
+            role: "viewer",
+            window_id: batch.window_id,
+            peer_identity: batch.target.clone(),
+            operation_id: answer.operation_id.clone(),
+            status,
+            file_count: count,
+            reason,
+        };
+    if !answer.accepted {
+        log::info!(
+            "file-transfer: drop request for window {} refused",
+            batch.window_id
+        );
+        emit_status(
+            app,
+            status(
+                "denied",
+                Some(known_reason(answer.reason.as_deref())),
+                batch.paths.len(),
+            ),
+        );
+        return;
+    }
+    emit_status(app, status("sending", None, batch.paths.len()));
+    let app = app.clone();
+    let operation_id = answer.operation_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut sent = 0usize;
+        let mut failure = None;
+        for (index, (path, size)) in batch.paths.iter().zip(&batch.sizes).enumerate() {
+            match send_one_file(&app, &batch, &operation_id, index, path, *size).await {
+                Ok(()) => sent += 1,
+                Err(reason) => {
+                    log::info!("file-transfer: sending file {index} of a batch failed: {reason}");
+                    failure = Some(reason);
+                }
+            }
+        }
+        let total = batch.paths.len();
+        log::info!(
+            "file-transfer: batch for window {} sent, {sent}/{total} file(s)",
+            batch.window_id
+        );
+        emit_status(
+            &app,
+            FileDropStatus {
+                role: "viewer",
+                window_id: batch.window_id,
+                peer_identity: batch.target.clone(),
+                operation_id,
+                status: if sent == total { "sent" } else { "partial" },
+                file_count: sent,
+                reason: failure,
+            },
+        );
+    });
+}
+
+async fn send_one_file(
+    app: &AppHandle,
+    batch: &OutgoingDrop,
+    operation_id: &str,
+    index: usize,
+    path: &std::path::Path,
+    size: u64,
+) -> Result<(), &'static str> {
+    let state = app.try_state::<SessionState>().ok_or("no-session")?;
+    let (connection, _) = state
+        .inner()
+        .control_channel_snapshot()
+        .ok_or("not-in-room")?;
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| "unreadable")?;
+    if file.metadata().await.map_err(|_| "unreadable")?.len() != size {
+        return Err("size-mismatch");
+    }
+    let mut attributes = HashMap::new();
+    attributes.insert("kind".to_string(), KIND_FILE.to_string());
+    attributes.insert("operationId".to_string(), operation_id.to_string());
+    attributes.insert("index".to_string(), index.to_string());
+    attributes.insert("grantToken".to_string(), batch.grant_token.clone());
+    let options = livekit::StreamByteOptions {
+        topic: rft::REMOTE_FILE_TRANSFER_TOPIC.to_string(),
+        attributes,
+        destination_identities: vec![livekit::prelude::ParticipantIdentity(batch.target.clone())],
+        id: None,
+        mime_type: Some(FILE_MIME.to_string()),
+        name: Some(String::new()),
+        total_length: Some(size),
+    };
+    let writer = connection
+        .room()
+        .local_participant()
+        .stream_bytes(options)
+        .await
+        .map_err(|_| "stream-open-failed")?;
+    let mut buffer = vec![0u8; CHUNK_BYTES];
+    let mut remaining = size;
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(CHUNK_BYTES as u64)).unwrap_or(CHUNK_BYTES);
+        let read = file
+            .read(&mut buffer[..want])
+            .await
+            .map_err(|_| "unreadable")?;
+        if read == 0 {
+            let _ = writer.close_with_reason("size-mismatch").await;
+            return Err("size-mismatch");
+        }
+        writer
+            .write(&buffer[..read])
+            .await
+            .map_err(|_| "stream-write-failed")?;
+        remaining -= read as u64;
+        tokio::time::sleep(CHUNK_PAUSE).await;
+    }
+    writer.close().await.map_err(|_| "stream-close-failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OP: &str = "0123456789abcdef0123456789abcdef";
+
+    fn info(
+        kind: &str,
+        mime: &str,
+        total: Option<u64>,
+        extra: &[(&str, &str)],
+    ) -> livekit::ByteStreamInfo {
+        let mut attributes = HashMap::new();
+        attributes.insert("kind".to_string(), kind.to_string());
+        for (k, v) in extra {
+            attributes.insert((*k).to_string(), (*v).to_string());
+        }
+        livekit::ByteStreamInfo {
+            id: "s".into(),
+            topic: rft::REMOTE_FILE_TRANSFER_TOPIC.into(),
+            timestamp: chrono::Utc::now(),
+            total_length: total,
+            attributes,
+            mime_type: mime.into(),
+            name: String::new(),
+            encryption_type: Default::default(),
+        }
+    }
+
+    #[test]
+    fn stream_headers_are_parsed_strictly() {
+        let req = info(
+            KIND_REQUEST,
+            JSON_MIME,
+            Some(10),
+            &[("windowId", "7"), ("grantToken", "t")],
+        );
+        assert_eq!(
+            stream_meta(&req),
+            Some(StreamMeta::Request {
+                window_id: 7,
+                grant_token: "t".into(),
+                declared: 10
+            })
+        );
+        let file = info(
+            KIND_FILE,
+            FILE_MIME,
+            Some(5),
+            &[("operationId", OP), ("index", "2"), ("grantToken", "t")],
+        );
+        assert_eq!(
+            stream_meta(&file),
+            Some(StreamMeta::File {
+                operation_id: OP.into(),
+                index: 2,
+                grant_token: "t".into(),
+                declared: 5
+            })
+        );
+        assert_eq!(
+            stream_meta(&info(KIND_ANSWER, JSON_MIME, Some(3), &[])),
+            Some(StreamMeta::Answer { declared: 3 })
+        );
+        // wrong mime, missing/extra attributes, empty token, oversize, unknown kind
+        assert_eq!(
+            stream_meta(&info(
+                KIND_REQUEST,
+                FILE_MIME,
+                Some(10),
+                &[("windowId", "7"), ("grantToken", "t")]
+            )),
+            None
+        );
+        assert_eq!(
+            stream_meta(&info(
+                KIND_REQUEST,
+                JSON_MIME,
+                Some(10),
+                &[("windowId", "7"), ("grantToken", "")]
+            )),
+            None
+        );
+        assert_eq!(
+            stream_meta(&info(
+                KIND_REQUEST,
+                JSON_MIME,
+                Some(10),
+                &[("windowId", "7")]
+            )),
+            None
+        );
+        assert_eq!(
+            stream_meta(&info(
+                KIND_REQUEST,
+                JSON_MIME,
+                Some(MAX_CONTROL_BODY_BYTES as u64 + 1),
+                &[("windowId", "7"), ("grantToken", "t")]
+            )),
+            None
+        );
+        assert_eq!(
+            stream_meta(&info(
+                KIND_REQUEST,
+                JSON_MIME,
+                None,
+                &[("windowId", "7"), ("grantToken", "t")]
+            )),
+            None
+        );
+        assert_eq!(
+            stream_meta(&info(
+                KIND_FILE,
+                FILE_MIME,
+                Some(rft::MAX_FILE_BYTES + 1),
+                &[("operationId", OP), ("index", "0"), ("grantToken", "t")]
+            )),
+            None
+        );
+        assert_eq!(
+            stream_meta(&info(
+                KIND_FILE,
+                FILE_MIME,
+                Some(1),
+                &[("operationId", "nope"), ("index", "0"), ("grantToken", "t")]
+            )),
+            None
+        );
+        assert_eq!(stream_meta(&info("other", JSON_MIME, Some(1), &[])), None);
+        let mut wrong_topic = info(KIND_ANSWER, JSON_MIME, Some(3), &[]);
+        wrong_topic.topic = "petal.remote-control.clipboard-text".into();
+        assert_eq!(stream_meta(&wrong_topic), None);
+    }
+
+    #[test]
+    fn accepted_batch_slots_are_claimed_once_by_the_right_sender() {
+        let op = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        accepted().lock_unpoisoned().insert(
+            op.to_string(),
+            AcceptedDrop {
+                sender: "viewer".into(),
+                window_id: 1,
+                grant_token: "t".into(),
+                files: vec![
+                    DropFile {
+                        name: "a.txt".into(),
+                        size: 3,
+                    },
+                    DropFile {
+                        name: "b.txt".into(),
+                        size: 4,
+                    },
+                ],
+                progress: vec![None, None],
+                saved: 0,
+                dest_dir: PathBuf::from("dest"),
+                expires: Instant::now() + ACCEPTED_TTL,
+            },
+        );
+        assert_eq!(
+            claim_file(op, "intruder", 0, "t", 3).map(|c| c.0),
+            Err(FileTransferError::UnknownFile)
+        );
+        assert_eq!(
+            claim_file(op, "viewer", 0, "stale", 3).map(|c| c.0),
+            Err(FileTransferError::UnknownFile)
+        );
+        assert_eq!(
+            claim_file(op, "viewer", 0, "t", 4).map(|c| c.0),
+            Err(FileTransferError::SizeMismatch)
+        );
+        assert_eq!(
+            claim_file(op, "viewer", 5, "t", 3).map(|c| c.0),
+            Err(FileTransferError::UnknownFile)
+        );
+        assert_eq!(
+            claim_file(op, "viewer", 0, "t", 3).map(|c| c.1.name),
+            Ok("a.txt".to_string())
+        );
+        assert_eq!(
+            claim_file(op, "viewer", 0, "t", 3).map(|c| c.0),
+            Err(FileTransferError::UnknownFile),
+            "replay"
+        );
+        assert_eq!(finish_file(op, 0, true), Some((1, 2, false)));
+        assert!(claim_file(op, "viewer", 1, "t", 4).is_ok());
+        assert_eq!(finish_file(op, 1, false), Some((1, 2, true)));
+        assert!(
+            accepted().lock_unpoisoned().get(op).is_none(),
+            "finished batch is forgotten"
+        );
+    }
+
+    #[test]
+    fn placing_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("petal-file-drop-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("raport.txt"), b"old").unwrap();
+        let temp = dir.join(".part");
+        std::fs::write(&temp, b"new").unwrap();
+        let placed = place_without_overwrite(&temp, &dir, "raport.txt").unwrap();
+        assert_eq!(placed, dir.join("raport (2).txt"));
+        assert_eq!(std::fs::read(dir.join("raport.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read(&placed).unwrap(), b"new");
+        assert!(!temp.exists());
+        std::fs::write(&temp, b"x").unwrap();
+        assert_eq!(
+            place_without_overwrite(&temp, &dir, "../evil"),
+            Err(FileTransferError::NameHasSeparator)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answer_round_trips_and_unknown_reasons_collapse() {
+        let a = DropAnswer {
+            operation_id: OP.into(),
+            accepted: false,
+            reason: Some("consent-denied".into()),
+        };
+        let json = serde_json::to_string(&a).unwrap();
+        assert_eq!(
+            json,
+            format!(r#"{{"operationId":"{OP}","accepted":false,"reason":"consent-denied"}}"#)
+        );
+        assert_eq!(serde_json::from_str::<DropAnswer>(&json).unwrap(), a);
+        assert_eq!(known_reason(Some("<script>")), "refused");
+        assert_eq!(known_reason(Some("consent-timed-out")), "consent-timed-out");
+    }
+}

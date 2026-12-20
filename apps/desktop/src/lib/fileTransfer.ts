@@ -1,0 +1,53 @@
+import type { RemoteFileTransferStatus } from './ipc.js';
+
+/** Most files one drop may carry (mirrors `remote_file_transfer::MAX_FILES_PER_REQUEST`). */
+export const MAX_DROP_FILES = 100;
+
+/** Viewer-side banner copy for a file-drop status. Counts only: the overlay
+ * never shows or logs a dropped file's name or path. */
+export function fileDropViewerMessage(status: RemoteFileTransferStatus): string | null {
+  if (status.role !== 'viewer') return null;
+  const n = status.fileCount;
+  const files = n === 1 ? '1 file' : `${n} files`;
+  switch (status.status) {
+    case 'awaitingConsent':
+      return `Asking to send ${files}…`;
+    case 'sending':
+      return `Sending ${files}…`;
+    case 'sent':
+      return `Sent ${files}.`;
+    case 'partial':
+      return `Only ${files} could be sent.`;
+    case 'denied':
+      return status.reason === 'consent-timed-out'
+        ? 'The sharer did not answer the file request.'
+        : status.reason === 'not-authorized'
+          ? 'Files can be dropped only while you control this window.'
+          : 'The sharer declined the files.';
+    case 'failed':
+      return 'The files could not be sent.';
+    default:
+      return null;
+  }
+}
+
+/** Local reason a drop cannot even be offered (null = go ahead). */
+export function fileDropBlockedMessage(active: boolean, grantToken: string | null, paths: string[]): string | null {
+  if (!active || !grantToken) return 'Take control of this window to drop files on it.';
+  if (paths.length === 0) return null;
+  if (paths.length > MAX_DROP_FILES) return `Drop at most ${MAX_DROP_FILES} files at once.`;
+  return null;
+}
+
+/** Human size for the consent list. */
+export function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB'];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
+}

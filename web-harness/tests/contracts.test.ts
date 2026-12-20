@@ -125,6 +125,7 @@ const contractFixture = JSON.parse(
     telepointer: string;
     remoteControl: string;
     remoteClipboardText: string;
+    remoteFileTransfer: string;
     viewerDemand: string;
     pipelineStats: string;
     latencyProbe: string;
@@ -946,8 +947,15 @@ test('remote-control packet policy pins reliability, destination, and authority'
     { packet: 'text', reliability: 'reliable', destination: 'host', authority: 'authenticatedController' },
     { packet: 'copyRequest', reliability: 'reliable', destination: 'host', authority: 'authenticatedController' },
     { packet: 'clipboardTextStream', reliability: 'reliable', destination: 'targetParticipant', authority: 'authenticatedRemoteControlGrant' },
+    { packet: 'fileDropRequest', reliability: 'reliable', destination: 'host', authority: 'authenticatedRemoteControlGrant' },
+    { packet: 'fileDropAnswer', reliability: 'reliable', destination: 'controller', authority: 'authenticatedHost' },
+    { packet: 'fileDropStream', reliability: 'reliable', destination: 'host', authority: 'authenticatedRemoteControlGrant' },
     { packet: 'redundantInputBundle', reliability: 'lossy', destination: 'host', authority: 'authenticatedController' },
   ]);
+});
+
+test('native file-transfer topic is pinned and unknown to web peers', () => {
+  assert.equal(contractFixture.topics.remoteFileTransfer, 'petal.remote-control.file-transfer');
 });
 
 test('remote-control fixture pins representative variant payloads', () => {

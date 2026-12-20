@@ -432,6 +432,7 @@
     "telepointer": "petal.telepointer",
     "remoteControl": "petal.remote-control",
     "remoteClipboardText": "petal.remote-control.clipboard-text",
+    "remoteFileTransfer": "petal.remote-control.file-transfer",
     "viewerDemand": "petal.viewer-demand",
     "pipelineStats": "petal.pipeline-stats",
     "latencyProbe": "petal.latency-probe",
@@ -1964,6 +1965,24 @@
       "packet": "clipboardTextStream",
       "reliability": "reliable",
       "destination": "targetParticipant",
+      "authority": "authenticatedRemoteControlGrant"
+    },
+    {
+      "packet": "fileDropRequest",
+      "reliability": "reliable",
+      "destination": "host",
+      "authority": "authenticatedRemoteControlGrant"
+    },
+    {
+      "packet": "fileDropAnswer",
+      "reliability": "reliable",
+      "destination": "controller",
+      "authority": "authenticatedHost"
+    },
+    {
+      "packet": "fileDropStream",
+      "reliability": "reliable",
+      "destination": "host",
       "authority": "authenticatedRemoteControlGrant"
     },
     {

@@ -148,6 +148,8 @@ export const COMMANDS = {
   remoteControlRequestEscalation: 'remote_control_request_escalation',
   remoteClipboardCopy: 'remote_clipboard_copy',
   remoteClipboardPaste: 'remote_clipboard_paste',
+  remoteFileDropSend: 'remote_file_drop_send',
+  remoteControlAnswerFileDrop: 'remote_control_answer_file_drop',
   remoteControlSend: 'remote_control_send',
   remoteControlSetActive: 'remote_control_set_active',
   renameRoom: 'rename_room',
@@ -329,6 +331,8 @@ export const EVENTS = {
   regionViewOptionsChanged: 'region-view-options-changed',
   regionControlStateChanged: 'region-control-state-changed',
   remoteControlStatus: 'remote-control-status',
+  remoteFileTransferStatus: 'remote-file-transfer-status',
+  remoteFileDrop: 'remote-file-drop',
   /** Sharer-side consent prompt. The discriminated payload's `kind` is
    * `control` for a parked control request or `fullControlEscalation` for a
    * Windows mode escalation. Both are rendered by the same non-activating
@@ -1281,7 +1285,31 @@ export type ControlConsentRequestedEvent =
       controllerName: string;
       windowTitle?: string;
       timeoutMs: number;
+    }
+  | {
+      /** One prompt for a whole batch of dropped files (file transfer, stage 1). */
+      kind: 'fileDrop';
+      windowId: number;
+      controllerId: string;
+      controllerName: string;
+      windowTitle?: string;
+      timeoutMs: number;
+      operationId: string;
+      /** Shown to the sharer only; never logged. */
+      files: { name: string; size: number }[];
     };
+
+/** Mirrors `remote_control::file_drop::FileDropStatus`. Counts and closed
+ * reason codes only -- never names or paths. */
+export type RemoteFileTransferStatus = {
+  role: 'viewer' | 'host';
+  windowId: number;
+  peerIdentity: string;
+  operationId: string;
+  status: 'awaitingConsent' | 'sending' | 'sent' | 'receiving' | 'saved' | 'partial' | 'denied' | 'failed';
+  fileCount: number;
+  reason?: string;
+};
 
 
 /** Mirrors `remote_control::RemoteControlDraft` (src-tauri/src/remote_control.rs). */
@@ -1937,6 +1965,8 @@ export interface CommandArgs {
   [COMMANDS.remoteControlRequestTimedOut]: { windowId: number; ownerIdentity?: string };
   [COMMANDS.remoteClipboardCopy]: { windowId: number; ownerIdentity?: string; grantToken?: string };
   [COMMANDS.remoteClipboardPaste]: { windowId: number; ownerIdentity?: string; grantToken?: string };
+  [COMMANDS.remoteFileDropSend]: { windowId: number; ownerIdentity?: string; grantToken?: string; paths: string[] };
+  [COMMANDS.remoteControlAnswerFileDrop]: { operationId: string; approve: boolean };
   // #905: date range for the export -- omitted/undefined defaults to the
   // last 2 days server-side; 0 means "all logs, no filtering". See
   // `logging::export_logs`'s doc comment (apps/desktop/src-tauri).
@@ -2150,6 +2180,8 @@ export interface CommandReturns {
   [COMMANDS.remoteControlPolicy]: RemoteControlPolicy;
   [COMMANDS.remoteClipboardCopy]: void;
   [COMMANDS.remoteClipboardPaste]: void;
+  [COMMANDS.remoteFileDropSend]: string;
+  [COMMANDS.remoteControlAnswerFileDrop]: boolean;
   [COMMANDS.remoteControlAnswerConsent]: boolean;
   [COMMANDS.remoteControlSetActive]: boolean;
   [COMMANDS.regionPlacementActive]: boolean;

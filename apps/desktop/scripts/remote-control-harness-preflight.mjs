@@ -109,6 +109,11 @@ assertDeepEqual(
   'remote clipboard stream topic'
 );
 assertDeepEqual(
+  fixture.topics.remoteFileTransfer,
+  'petal.remote-control.file-transfer',
+  'remote file-transfer stream topic'
+);
+assertDeepEqual(
   fixture.remoteClipboardStreams,
   {
     topic: 'petal.remote-control.clipboard-text',

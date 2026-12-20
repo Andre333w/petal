@@ -79,8 +79,10 @@
     CameraPublishState,
     CameraPublishStateSnapshot,
     DrawUpdate,
+    FreeFileTransferSummary,
     MenubarPillState,
     RemoteControlStatus,
+    ShareFreeFileTransferChanged,
     MicMuteChanged,
     StartCameraPublishResult,
     StreamLiveState
@@ -118,6 +120,10 @@
   // #875: local shared-window COUNT (not just the shareActive boolean) --
   // feeds the local tile's non-interactive multi-share count pill.
   let shareCount = $state(0);
+  // Read back from the native shares, never assumed, so the control cannot
+  // show a permission the host does not have.
+  let freeTransfer = $state<FreeFileTransferSummary | null>(null);
+  let freeTransferVersion = 0;
   let sharePickerOpen = $state(false);
   let remoteControlAllowed = $state(session.remoteControlPolicy !== 'off');
 
@@ -183,6 +189,7 @@
   let unlistenRestorePill: UnlistenFn | undefined;
   let unlistenSharePicker: UnlistenFn | undefined;
   let unlistenShareState: UnlistenFn | undefined;
+  let unlistenFreeTransfer: UnlistenFn | undefined;
   let unlistenSharePickerVisibility: UnlistenFn | undefined;
   let unlistenDrawUpdate: UnlistenFn | undefined;
   let unlistenAiChatRefused: UnlistenFn | undefined;
@@ -363,6 +370,10 @@
         EVENTS.shareStateChanged,
         () => void refreshShareState()
       );
+      unlistenFreeTransfer = await listen<ShareFreeFileTransferChanged>(
+        EVENTS.shareFreeFileTransferChanged,
+        () => void refreshFreeTransfer()
+      );
       unlistenSharePickerVisibility = await listen<{ open: boolean }>(
         EVENTS.sharePickerVisibilityChanged,
         (event) => {
@@ -404,6 +415,7 @@
     if (elapsedTimer) clearInterval(elapsedTimer);
     unlistenSharePicker?.();
     unlistenShareState?.();
+    unlistenFreeTransfer?.();
     unlistenSharePickerVisibility?.();
     unlistenMicMute?.();
     unlistenCameraPublishState?.();
@@ -632,6 +644,16 @@
     } catch {
       // No Tauri backend (plain browser preview) — leave as-is.
     }
+    await refreshFreeTransfer();
+  }
+
+  async function refreshFreeTransfer(enabled?: boolean) {
+    const version = ++freeTransferVersion;
+    const next = await (enabled === undefined
+      ? invoke<FreeFileTransferSummary | null>(COMMANDS.freeFileTransferSummary)
+      : invoke<FreeFileTransferSummary | null>(COMMANDS.setAllSharesFreeFileTransfer, { enabled })
+    ).catch(() => null);
+    if (version === freeTransferVersion) freeTransfer = next;
   }
 
   async function openSharePicker() {
@@ -828,6 +850,8 @@
         sharingLiveBackground={shareActive ? localShareColor : undefined}
         sharingLiveColor={shareActive ? localShareInk : undefined}
         {remoteControlAllowed}
+        {freeTransfer}
+        onFreeTransferToggle={(enabled) => void refreshFreeTransfer(enabled)}
         localVideoStream={localPreviewStream}
         pillHost={{
           orientation: pill.orientation,

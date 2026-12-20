@@ -65,7 +65,8 @@
   } from '#lib/motion.js';
   import { installDismissibleLayer } from '@petal/shared/ui/dismissibleLayer';
   import type { IdentityColor } from './Avatar.svelte';
-  import type { DrawUpdate } from '#lib/ipc.js';
+  import type { DrawUpdate, FreeFileTransferSummary } from '#lib/ipc.js';
+  import { freeTransferLabel } from '#lib/fileTransfer.js';
 
   type PillResizeDirection =
     | 'East'
@@ -109,6 +110,10 @@
     remoteControlAllowed?: boolean;
     /** The room is being live streamed: the pill carries a red LIVE dot. */
     live?: boolean;
+    /** Free file transfer over our own shares: the switch in the large state,
+     * an amber marker on the pill while it is on. */
+    freeTransfer?: FreeFileTransferSummary | null;
+    onFreeTransferToggle?: (enabled: boolean) => void;
     stateTitle?: string | null;
     stateDetail?: string | null;
     stateTone?: 'info' | 'warning';
@@ -173,6 +178,8 @@
     sharingLiveColor,
     remoteControlAllowed = true,
     live = false,
+    freeTransfer = null,
+    onFreeTransferToggle,
     stateTitle = null,
     stateDetail = null,
     stateTone = 'info',
@@ -815,6 +822,8 @@
       sidePanel={chatOpen ? chatDrawer : undefined}
       onOpenDeviceMenu={(kind, el) => openDeviceMenu(kind, el)}
       deviceMenuKind={deviceMenu}
+      {freeTransfer}
+      {onFreeTransferToggle}
       topbarAction={viewSwitcher}
     />
   </div>
@@ -951,6 +960,17 @@
       {#if live}
         <!-- Overlaid, so the pill's measured geometry never changes. -->
         <span class="pill-live-dot" role="img" aria-label="This meeting is live"></span>
+      {/if}
+      {#if freeTransfer && freeTransfer.enabled > 0}
+        <span
+          class="pill-free-transfer"
+          role="img"
+          aria-label={freeTransferLabel(freeTransfer)}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M7 20V5M3 9l4-4 4 4M17 4v15M13 15l4 4 4-4" />
+          </svg>
+        </span>
       {/if}
     </div>
     {#if moreOpen}
@@ -1144,6 +1164,33 @@
     background: var(--danger);
     box-shadow: 0 0 0 2px var(--surface-raised);
     pointer-events: none;
+  }
+
+  /* Files move without asking: amber, at the corner opposite the live dot, and
+     overlaid so the pill's measured geometry never changes. */
+  .pill-free-transfer {
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 16px;
+    height: 16px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: var(--warning);
+    color: var(--warning-bg);
+    box-shadow: 0 0 0 2px var(--surface-raised);
+    pointer-events: none;
+  }
+
+  .pill-free-transfer svg {
+    width: 11px;
+    height: 11px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
 
   .pill-control-slot {

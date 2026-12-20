@@ -11,7 +11,9 @@ import {
   MAX_DROP_FILES,
   fileDropBlockedMessage,
   fileDropViewerMessage,
-  formatFileSize
+  formatFileSize,
+  freeTransferLabel,
+  freeTransferNextEnabled
 } from '../src/lib/fileTransfer.ts';
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
@@ -75,6 +77,44 @@ test('free file transfer (feature 4b) skips only the question, never the checks'
   // Approval goes through the sharer's own answer path, which checks again.
   const approve = fileDropRs.slice(fileDropRs.indexOf('fn approve_without_question'), fileDropRs.indexOf('pub fn share_free_file_transfer'));
   assert.match(approve, /answer_file_drop_inner\(&app, &operation_id, true,/);
+});
+
+test('free file transfer: one native state behind every sharer control', () => {
+  const regionRs = read('../src-tauri/src/region_window.rs');
+  const meeting = read('../src/routes/meeting/[room]/+page.svelte');
+  const region = read('../src/routes/region-window/+page.svelte');
+  const hover = read('../src/routes/hover-tab/+page.svelte');
+  const gallery = read('../src/lib/components/Gallery.svelte');
+  const chrome = read('../src/lib/components/MeetingChrome.svelte');
+  for (const name of ['free_file_transfer_summary', 'set_all_shares_free_file_transfer']) {
+    assert.equal(libRs.match(new RegExp(`remote_control::file_drop::${name},`, 'g'))?.length, 2, name);
+  }
+  // Only apply_free_file_transfer writes the share record, and it tells everyone.
+  assert.equal(fileDropRs.match(/state\.set_share_free_file_transfer\(/g)?.length, 1);
+  const apply = fileDropRs.slice(fileDropRs.indexOf('fn apply_free_file_transfer'), fileDropRs.indexOf('pub fn set_share_free_file_transfer'));
+  assert.match(apply, /"share-free-file-transfer-changed"/);
+  assert.match(apply, /emit_region_view_options_changed/);
+  assert.equal(EVENTS.shareFreeFileTransferChanged, 'share-free-file-transfer-changed');
+  assert.match(regionRs, /file_drop::apply_free_file_transfer\(&app, &state, token, enabled\)/);
+  // Meeting window, top right, and the collapsed pill.
+  assert.match(gallery, /<div class="topbar-right">\s*(<!--[\s\S]*?-->\s*)?\{#if freeTransfer && freeTransfer\.shared > 0\}/);
+  assert.match(chrome, /freeTransfer\.enabled > 0[\s\S]{0,80}pill-free-transfer/);
+  assert.match(meeting, /EVENTS\.shareFreeFileTransferChanged,\s*\(\) => void refreshFreeTransfer\(\)/);
+  // Petal View: title bar and menu. Hover tab: marker.
+  assert.match(region, /shareActive && freeFileTransfer !== null/);
+  assert.match(region, /onFreeFileTransfer: \(enabled\) => void setRegionFreeFileTransfer\(enabled\)/);
+  assert.match(region, /liveSlateRemainingS,\s*freeFileTransfer\s*\)/);
+  assert.match(hover, /EVENTS\.shareFreeFileTransferChanged/);
+  assert.match(hover, /\{#if isFreeTransfer\}/);
+});
+
+test('free file transfer: while any share is on, a click is the way out', () => {
+  assert.equal(freeTransferNextEnabled({ shared: 2, enabled: 0 }), true);
+  assert.equal(freeTransferNextEnabled({ shared: 2, enabled: 1 }), false);
+  assert.equal(freeTransferNextEnabled({ shared: 2, enabled: 2 }), false);
+  assert.match(freeTransferLabel({ shared: 1, enabled: 0 }), /is off: you approve every file/);
+  assert.match(freeTransferLabel({ shared: 1, enabled: 1 }), /is on: files move without asking you/);
+  assert.match(freeTransferLabel({ shared: 3, enabled: 1 }), /on for 1 of 3 shares/);
 });
 
 test('the control overlay sends drops only through the grant-checked command', () => {

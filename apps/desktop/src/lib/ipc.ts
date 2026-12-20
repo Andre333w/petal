@@ -205,6 +205,9 @@ export const COMMANDS = {
   shareRemoteControlAllowed: 'share_remote_control_allowed',
   setShareFreeFileTransfer: 'set_share_free_file_transfer',
   shareFreeFileTransfer: 'share_free_file_transfer',
+  freeFileTransferSummary: 'free_file_transfer_summary',
+  setAllSharesFreeFileTransfer: 'set_all_shares_free_file_transfer',
+  setRegionFreeFileTransfer: 'set_region_free_file_transfer',
   sharedWindowIds: 'shared_window_ids',
   startTestCockpit: 'start_test_cockpit',
   startCameraPublish: 'start_camera_publish_command',
@@ -357,6 +360,7 @@ export const EVENTS = {
   roomUpdated: 'room-updated',
   shareError: 'share-error',
   shareStateChanged: 'share-state-changed',
+  shareFreeFileTransferChanged: 'share-free-file-transfer-changed',
   /** The room's live-stream state changed (`petal.live`). */
   streamLiveChanged: 'stream-live-changed',
   /** Our own client-mode stream: phase and stats, about once a second. */
@@ -1043,6 +1047,18 @@ export interface ShareStateChanged {
   shared: boolean;
 }
 
+/** Free file transfer was switched for one live share, from any control. */
+export interface ShareFreeFileTransferChanged {
+  windowId: number;
+  enabled: boolean;
+}
+
+/** Our own live shares, and how many of them have free file transfer on. */
+export interface FreeFileTransferSummary {
+  shared: number;
+  enabled: number;
+}
+
 /** Consent and outcome for one exact active-share incarnation. */
 export interface ShareAudioState {
   windowId: number;
@@ -1091,6 +1107,8 @@ export interface RegionViewOptionsState {
   audioEnabled: boolean;
   audioAvailable: boolean;
   audioError: string | null;
+  /** Free file transfer of this share; null where the host has no such mode. */
+  freeFileTransfer: boolean | null;
 }
 
 export interface RegionViewOptionsChanged {
@@ -2081,6 +2099,8 @@ export interface CommandArgs {
   [COMMANDS.shareRemoteControlAllowed]: { windowId: number };
   [COMMANDS.setShareFreeFileTransfer]: { windowId: number; enabled: boolean };
   [COMMANDS.shareFreeFileTransfer]: { windowId: number };
+  [COMMANDS.setAllSharesFreeFileTransfer]: { enabled: boolean };
+  [COMMANDS.setRegionFreeFileTransfer]: { windowLabel: string; enabled: boolean };
   [COMMANDS.shareAudioState]: { windowId: number };
   [COMMANDS.shareCaptureOptions]: { windowId: number };
   [COMMANDS.setShareFps]: { windowId: number; fps: number };
@@ -2223,6 +2243,9 @@ export interface CommandReturns {
   [COMMANDS.remoteControlAnswerFileDrop]: boolean;
   [COMMANDS.setShareFreeFileTransfer]: boolean;
   [COMMANDS.shareFreeFileTransfer]: boolean;
+  [COMMANDS.freeFileTransferSummary]: FreeFileTransferSummary | null;
+  [COMMANDS.setAllSharesFreeFileTransfer]: FreeFileTransferSummary | null;
+  [COMMANDS.setRegionFreeFileTransfer]: RegionViewOptionsState;
   [COMMANDS.remoteControlAnswerConsent]: boolean;
   [COMMANDS.remoteControlSetActive]: boolean;
   [COMMANDS.regionPlacementActive]: boolean;
@@ -2316,6 +2339,7 @@ export interface EventPayloads {
   [EVENTS.roomLeft]: RoomLeftEvent;
   [EVENTS.shareError]: ShareErrorPayload;
   [EVENTS.shareStateChanged]: ShareStateChanged;
+  [EVENTS.shareFreeFileTransferChanged]: ShareFreeFileTransferChanged;
   [EVENTS.shareAudioStateChanged]: ShareAudioState;
   [EVENTS.shareControlModeChanged]: ShareControlModeChanged;
   [EVENTS.sharePickerChanged]: void;

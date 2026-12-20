@@ -1303,6 +1303,9 @@ pub fn run() {
             remote_control::file_drop::remote_control_answer_file_drop,
             remote_control::file_drop::share_free_file_transfer,
             remote_control::file_drop::set_share_free_file_transfer,
+            remote_control::file_drop::free_file_transfer_summary,
+            remote_control::file_drop::set_all_shares_free_file_transfer,
+            region_window::set_region_free_file_transfer,
             #[cfg(target_os = "macos")]
             remote_control::remote_control_request_escalation,
             #[cfg(target_os = "macos")]
@@ -1896,6 +1899,9 @@ pub fn run() {
             remote_control::file_drop::remote_control_answer_file_drop,
             remote_control::file_drop::share_free_file_transfer,
             remote_control::file_drop::set_share_free_file_transfer,
+            remote_control::file_drop::free_file_transfer_summary,
+            remote_control::file_drop::set_all_shares_free_file_transfer,
+            region_window::set_region_free_file_transfer,
             remote_control::remote_control_request_escalation,
             remote_control::remote_control_request_timed_out,
             remote_control::remote_control_revoke,

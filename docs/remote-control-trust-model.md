@@ -232,6 +232,13 @@ enabled*.
   (it could not be told apart from a deliberate pull, which is why consent
   sits at the paste on the controller, not at the Copy). The grant is
   re-checked at every request; folders are not offered.
+- **Files, but not text, can be copied from a shared screen.** A Copy on a
+  whole-screen share (Windows hosts; not a Petal View) must carry that share's
+  exact envelope. The keystroke goes to whatever the sharer has in front, so the
+  host first requires that window to be on the shared monitor (the desktop
+  itself counts on every monitor); otherwise no key is sent. Only a file list
+  becomes an offer, with the same question at the paste. Text copied this way
+  stays on the host.
 - **Free file transfer is the sharer's per-share opt-out of those two
   questions.** On a Windows host the share options menu has a "Free file
   transfer" item. It is off for every new share, held in the native share

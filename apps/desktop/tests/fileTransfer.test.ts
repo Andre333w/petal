@@ -77,6 +77,15 @@ test('free file transfer (feature 4b) skips only the question, never the checks'
   assert.match(approve, /answer_file_drop_inner\(&app, &operation_id, true,/);
 });
 
+test('files can be copied from a shared desktop, but never clipboard text', () => {
+  const rc = read('../src-tauri/src/remote_control.rs');
+  const copy = rc.slice(rc.indexOf('fn execute_host_clipboard_copy'), rc.indexOf('fn apply_clipboard_copy_response'));
+  const guard = copy.indexOf('foreground_is_on_display(window_id)');
+  assert.ok(guard > 0 && guard < copy.indexOf('run_clipboard_shortcut('), 'checked before any key is sent');
+  assert.match(copy, /Ok\(_\) if display_share => \{\s*fail\("display-share-text"\);\s*return None;/);
+  assert.match(rc, /display_copy_request_is_bound\(request\) && state\.active_share_is_full_display\(request\.window_id\)/);
+});
+
 test('the control overlay sends drops only through the grant-checked command', () => {
   assert.match(controlRoute, /listen<RemoteFileDropEvent>\(EVENTS\.remoteFileDrop,/);
   assert.equal(EVENTS.remoteFileDrop, 'remote-file-drop');

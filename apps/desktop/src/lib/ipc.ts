@@ -2218,7 +2218,9 @@ export interface CommandReturns {
   [COMMANDS.remoteControlAllowed]: boolean;
   [COMMANDS.remoteControlPolicy]: RemoteControlPolicy;
   [COMMANDS.remoteClipboardCopy]: void;
-  [COMMANDS.remoteClipboardPaste]: void;
+  /** false: the clipboard holds files copied from this same share, so the
+   *  paste is the host's own; the overlay sends Ctrl+V as ordinary keys. */
+  [COMMANDS.remoteClipboardPaste]: boolean;
   [COMMANDS.remoteFileDropSend]: string;
   [COMMANDS.remoteControlAnswerFileDrop]: boolean;
   [COMMANDS.setShareFreeFileTransfer]: boolean;

@@ -5654,6 +5654,25 @@ async fn read_clipboard_stream(
     Some(body)
 }
 
+/// A Copy on a shared screen exists for files only (see
+/// [execute_host_clipboard_copy]): a Windows host, a whole screen (a Petal View
+/// covers only part of one) and a request bound to that exact share.
+#[cfg(target_os = "windows")]
+fn display_copy_is_allowed(state: &SessionState, request: &RemoteClipboardCopyRequest) -> bool {
+    display_copy_request_is_bound(request) && state.active_share_is_full_display(request.window_id)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn display_copy_is_allowed(_state: &SessionState, _request: &RemoteClipboardCopyRequest) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn display_copy_request_is_bound(request: &RemoteClipboardCopyRequest) -> bool {
+    request.target_kind == Some(RemoteControlTargetKind::Display)
+        && request.share_instance_id.as_deref().is_some_and(|id| !id.is_empty())
+}
+
 fn clipboard_copy_message_if_authorized(
     state: &SessionState,
     local_identity: &str,
@@ -5685,7 +5704,7 @@ fn clipboard_copy_message_if_authorized(
     if state.active_share_frame(request.window_id).is_none() {
         return refuse("no-active-share");
     }
-    if active_display_share(state, request.window_id) {
+    if active_display_share(state, request.window_id) && !display_copy_is_allowed(state, request) {
         return refuse("display-share");
     }
     #[cfg(target_os = "windows")]
@@ -5696,8 +5715,12 @@ fn clipboard_copy_message_if_authorized(
         let Some(target) = state.control_target_snapshot(request.window_id, share_instance_id) else {
             return refuse("share-instance-mismatch");
         };
-        if target_kind != RemoteControlTargetKind::Window || target.kind != TargetKind::Window {
-            return refuse("not-a-window-target");
+        let expected = match target.kind {
+            TargetKind::Window => RemoteControlTargetKind::Window,
+            TargetKind::Display => RemoteControlTargetKind::Display,
+        };
+        if target_kind != expected {
+            return refuse("target-kind-mismatch");
         }
     }
     let message = clipboard_key_message(
@@ -5756,6 +5779,14 @@ fn execute_host_clipboard_copy(
         fail("clipboard-unavailable");
         return None;
     };
+    // A screen share sends keys to whatever is in front, so check first that
+    // this is something the controller can see on the shared screen.
+    let display_share = message.target_kind == Some(RemoteControlTargetKind::Display);
+    #[cfg(target_os = "windows")]
+    if display_share && !crate::windows_drop_target::foreground_is_on_display(window_id) {
+        fail("foreground-not-on-shared-display");
+        return None;
+    }
     let deadline = Instant::now() + remote_clipboard::REMOTE_COPY_OBSERVATION_DEADLINE;
     if let Err(error) = run_clipboard_shortcut(app, message.clone(), ClipboardShortcut::Copy) {
         let _ = error;
@@ -5772,6 +5803,12 @@ fn execute_host_clipboard_copy(
                 return None;
             }
             let bytes = match clipboard.read_transfer_text() {
+                // The text clipboard stays an application-window feature: on a
+                // shared screen the text was copied on the host and stays there.
+                Ok(_) if display_share => {
+                    fail("display-share-text");
+                    return None;
+                }
                 Ok(bytes) => bytes,
                 // Feature 2: copied files become an offer (manifest only; the
                 // sharer is asked at the first paste, not here). Windows hosts only.
@@ -6603,6 +6640,7 @@ async fn send_clipboard_text_stream(
 async fn controller_clipboard_target(
     window_id: u32,
     owner_identity: &str,
+    shortcut: ClipboardShortcut,
 ) -> Result<(RemoteControlTargetKind, Option<String>), String> {
     #[cfg(target_os = "macos")]
     {
@@ -6614,6 +6652,7 @@ async fn controller_clipboard_target(
         if target.target_kind != RemoteControlTargetKind::Window {
             return Err("remote clipboard requires an application-window share".to_string());
         }
+        let _ = shortcut;
         return Ok((target.target_kind, target.share_instance_id));
     }
     #[cfg(target_os = "windows")]
@@ -6625,17 +6664,23 @@ async fn controller_clipboard_target(
                 window.window_id == window_id && window.owner_identity == owner_identity && !window.hidden
             })
             .ok_or_else(|| format!("remote window {window_id} is not open"))?;
-        if target.source_kind != crate::transport::publisher::SharedSourceKind::Window {
-            return Err("remote clipboard requires an application-window share".to_string());
-        }
-        return Ok((
-            RemoteControlTargetKind::Window,
-            target.share_instance_id,
-        ));
+        use crate::transport::publisher::SharedSourceKind;
+        // Copy also works on a shared screen, for files only; the host needs
+        // the share instance to accept it.
+        let target_kind = match target.source_kind {
+            SharedSourceKind::Window => RemoteControlTargetKind::Window,
+            SharedSourceKind::Display
+                if shortcut == ClipboardShortcut::Copy && target.share_instance_id.is_some() =>
+            {
+                RemoteControlTargetKind::Display
+            }
+            _ => return Err("remote clipboard requires an application-window share".to_string()),
+        };
+        return Ok((target_kind, target.share_instance_id));
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (window_id, owner_identity);
+        let _ = (window_id, owner_identity, shortcut);
         Err("remote clipboard is unavailable on this platform".to_string())
     }
 }
@@ -6854,7 +6899,7 @@ pub async fn remote_clipboard_copy(
         .filter(|token| !token.is_empty())
         .ok_or_else(|| "remote-control grant is not active".to_string())?;
     let (target_kind, share_instance_id) =
-        controller_clipboard_target(window_id, &target_user_id).await?;
+        controller_clipboard_target(window_id, &target_user_id, ClipboardShortcut::Copy).await?;
     let local_clipboard_sequence = remote_clipboard::system_clipboard()
         .sequence()
         .map_err(|error| error.to_string())?;
@@ -6903,13 +6948,16 @@ pub async fn remote_clipboard_copy(
     Ok(())
 }
 
+/// False when nothing was sent because the clipboard holds files copied from this
+/// same share: the overlay then forwards Ctrl+V as ordinary keys and the host,
+/// which still has those files on its own clipboard, pastes them itself.
 #[tauri::command]
 pub async fn remote_clipboard_paste(
     app: AppHandle,
     window_id: u32,
     owner_identity: Option<String>,
     grant_token: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (publisher, controller_id, target_user_id) =
         viewer_channel(&app, window_id, owner_identity.as_deref())?;
     #[cfg(not(feature = "cockpit-privileged"))]
@@ -6917,10 +6965,14 @@ pub async fn remote_clipboard_paste(
     let grant_token = grant_token
         .filter(|token| !token.is_empty())
         .ok_or_else(|| "remote-control grant is not active".to_string())?;
-    let _ = controller_clipboard_target(window_id, &target_user_id).await?;
-    let bytes = remote_clipboard::system_clipboard()
-        .read_transfer_text()
-        .map_err(|error| error.to_string())?;
+    let contents = remote_clipboard::system_clipboard().read_transfer_text();
+    if matches!(contents, Err(remote_clipboard::ClipboardError::FileTransfer))
+        && file_pull::offer_came_from(&target_user_id, window_id)
+    {
+        return Ok(false);
+    }
+    let _ = controller_clipboard_target(window_id, &target_user_id, ClipboardShortcut::Paste).await?;
+    let bytes = contents.map_err(|error| error.to_string())?;
     // The stream protocol is intentionally independent of Copy. A fresh ID
     // is generated for every user Paste, regardless of any prior Copy.
     let operation_id = remote_clipboard::new_operation_id().map_err(|error| error.to_string())?;
@@ -6935,7 +6987,8 @@ pub async fn remote_clipboard_paste(
         grant_token,
         bytes,
     )
-    .await
+    .await?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -24123,6 +24176,28 @@ mod tests {
             name: String::new(),
             encryption_type: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_copy_on_a_shared_screen_must_name_that_exact_display_share() {
+        let request = |kind: Option<&str>, instance: Option<&str>| {
+            let mut value = serde_json::json!({
+                "v": VERSION, "kind": "copy", "targetUserId": "host", "controllerId": "c",
+                "windowId": 42, "seq": 1, "grantToken": "0123456789abcdef0123456789abcdef",
+                "operationId": "0123456789abcdef0123456789abcdef",
+            });
+            if let Some(kind) = kind {
+                value["targetKind"] = kind.into();
+            }
+            if let Some(instance) = instance {
+                value["shareInstanceId"] = instance.into();
+            }
+            parse_clipboard_copy_request(&serde_json::to_vec(&value).unwrap()).unwrap()
+        };
+        assert!(display_copy_request_is_bound(&request(Some("display"), Some("share-42"))));
+        assert!(!display_copy_request_is_bound(&request(None, None)), "legacy copy stays refused");
+        assert!(!display_copy_request_is_bound(&request(Some("window"), Some("share-42"))));
+        assert!(!display_copy_request_is_bound(&request(Some("display"), Some(""))));
     }
 
     #[test]

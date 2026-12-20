@@ -1139,7 +1139,7 @@ Native desktop clients add one plain-text clipboard extension without changing
 - A reliable `kind: "copy"` request remains on `petal.remote-control`. It carries
   the common target/controller/window fields, the active `grantToken`, and a
   32-lowercase-hex-character `operationId`. A capable controller may also
-  carry the existing `targetKind: "window"` and `shareInstanceId` envelope so
+  carry the existing `targetKind` and `shareInstanceId` envelope so
   a Windows host can bind the request to the exact live share; the pair is
   omitted for legacy Mac-host requests. Older clients and browser peers do not
   recognize this kind and ignore it.
@@ -1229,7 +1229,14 @@ longer only refused, but it also moves nothing and asks nobody:
 4. `revoke` (controller → host, JSON, same attributes; body `{operationId}`)
    is sent when the controller's clipboard no longer holds the offer.
 
-Pasting inside the controlled window stays a plain local copy on the host; the
+On a shared screen (`targetKind: "display"`, a whole screen and not a Petal
+View) a Copy request serves files only, and only with the full envelope: the
+host first checks that its foreground window is on the shared monitor (or is
+the desktop), and copied text stays on the host, with no response.
+
+Pasting inside the controlled window stays a plain local copy on the host: when
+the controller's clipboard still holds the offer from that same share, its
+Ctrl+V travels as ordinary `key` packets instead of a `paste` stream. The file
 protocol is not involved. A paste on the controller lands wherever the user
 pasted it (the paste target writes it); Petal writes no file for a pull.
 Folders are not offered yet. The text clipboard contract is unchanged.

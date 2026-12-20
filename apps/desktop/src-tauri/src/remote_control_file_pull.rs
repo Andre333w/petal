@@ -642,6 +642,21 @@ pub(super) async fn viewer_on_offer(
     }
 }
 
+/// Is the file list on this controller's clipboard the one it copied from this
+/// very share? Then a paste back into the share is the host's own local copy.
+#[cfg(target_os = "windows")]
+pub(super) fn offer_came_from(owner: &str, window_id: u32) -> bool {
+    controller_offers()
+        .lock_unpoisoned()
+        .current(Instant::now())
+        .is_some_and(|offer| offer.owner == owner && offer.window_id == window_id)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn offer_came_from(_owner: &str, _window_id: u32) -> bool {
+    false
+}
+
 fn send_revoke(app: &AppHandle, host: &str, window_id: u32, grant_token: &str, operation_id: &str) {
     let app = app.clone();
     let host = host.to_string();

@@ -875,6 +875,21 @@ impl SessionState {
         ))
     }
 
+    /// Whether this live share is a whole screen (not a Petal View region).
+    pub(crate) fn active_share_is_full_display(&self, window_id: u32) -> bool {
+        self.joined
+            .lock_unpoisoned()
+            .as_ref()
+            .and_then(|session| {
+                session
+                    .media
+                    .shares
+                    .iter()
+                    .find(|share| share.token == window_id)
+            })
+            .is_some_and(|share| share.kind == SharedSourceKind::Display)
+    }
+
     pub(crate) fn shared_window_screen_status(&self, window_id: u32) -> SharedWindowScreenStatus {
         let share_instance_id = {
             let joined = self.joined.lock_unpoisoned();

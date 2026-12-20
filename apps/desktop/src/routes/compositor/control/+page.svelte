@@ -837,13 +837,43 @@
 
   function invokeClipboardOperation(operation: RemoteClipboardOperation) {
     if (!active) return;
-    const command =
-      operation === 'copy' ? COMMANDS.remoteClipboardCopy : COMMANDS.remoteClipboardPaste;
-    void invoke(command, {
-      windowId,
-      ownerIdentity,
-      grantToken: grantToken ?? undefined
-    }).catch(() => {});
+    const args = { windowId, ownerIdentity, grantToken: grantToken ?? undefined };
+    if (operation === 'copy') {
+      void invoke(COMMANDS.remoteClipboardCopy, args).catch(() => {});
+      return;
+    }
+    void invoke<boolean>(COMMANDS.remoteClipboardPaste, args)
+      .then((handled) => {
+        if (handled === false && active) sendHostPasteChord();
+      })
+      .catch(() => {});
+  }
+
+  // Files copied from this share are still on the host's own clipboard, so a
+  // paste back into it is an ordinary Ctrl+V there: the same four key events a
+  // chord that Petal does not intercept would produce.
+  function sendHostPasteChord() {
+    const chord = [
+      ['Control', 'ControlLeft', 'down', 1],
+      ['v', 'KeyV', 'down', 0],
+      ['v', 'KeyV', 'up', 0],
+      ['Control', 'ControlLeft', 'up', 1]
+    ] as const;
+    chord.forEach(([key, code, action, location], index) => {
+      send({
+        kind: 'key',
+        action,
+        windowId,
+        targetOwnerId: ownerIdentity,
+        seq: nextSeq(),
+        grantToken: grantToken ?? undefined,
+        key,
+        code,
+        repeat: false,
+        location,
+        modifiers: { alt: false, ctrl: index < chord.length - 1, meta: false, shift: false }
+      });
+    });
   }
 
   // #373: the composed result of an IME sequence (CJK, dead keys, emoji

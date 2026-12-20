@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IServiceProvider, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED,
@@ -37,7 +38,8 @@ use windows::Win32::UI::Shell::{
     SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, WindowFromPoint, GA_ROOT,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+    WindowFromPoint, GA_ROOT,
 };
 
 use crate::platform::cg::WindowFrame;
@@ -201,6 +203,27 @@ fn share_geometry(
             raw,
         )),
     }
+}
+
+/// Is what the sharer has in front part of the shared screen `window_id`? The
+/// desktop itself counts on every screen (it shows the same folder everywhere);
+/// any other window must sit on the shared monitor.
+pub(crate) fn foreground_is_on_display(window_id: u32) -> bool {
+    let Ok(target) = crate::windows_capture_target::resolve(window_id) else {
+        return false;
+    };
+    if target.kind() != TargetKind::Display {
+        return false;
+    }
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.0.is_null() {
+        return false;
+    }
+    if classify_root_class(&class_name(foreground)) == RootKind::Desktop {
+        return true;
+    }
+    let monitor = unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) };
+    !monitor.0.is_null() && monitor.0 as usize == target.raw_handle()
 }
 
 /// Resolve the destination for a drop at `point` on share `window_id`.

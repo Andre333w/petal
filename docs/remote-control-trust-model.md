@@ -196,6 +196,42 @@ enabled*.
   application's reachable in-window context menu, toolbar, or dropdown for
   both operations; mixing its Copy with Petal keyboard Paste overwrites B from
   A. Browser peers do not implement the native clipboard extension.
+- **Native file drop is a consented, one-way A→B extension.** Files dropped
+  on a controlled remote window reach the sharer only when (1) the controller
+  holds the active grant and token for that shared window, checked again at
+  approval and for every file stream, (2) the sharer approves the whole listed
+  batch once in the consent panel (a 30 s timeout denies; nothing is
+  pre-trusted), and (3) every name passes the remote-name policy
+  (`remote_file_transfer.rs`: single plain component, no separators, `..`,
+  `:`/ADS, control characters, reserved device names; never rewritten) and
+  every stream delivers exactly its declared size within the count/size caps.
+  The host writes through a temporary file and a no-overwrite link, so a drop
+  can never replace an existing file. By default that is `Downloads/Petal`;
+  on Windows the controller's drop point may instead pick the Explorer folder
+  (or Desktop) under it, but only inside what is shared (a window share never
+  reaches another window), resolved by the host before asking and shown in the
+  consent prompt; if it disappears before Allow the drop is refused, never
+  redirected. The folder itself is never sent back or logged, and it never opens or runs what it received. Revoking the
+  grant or leaving the room forgets pending and accepted batches. Names, paths
+  and contents are not logged or sent in status/telemetry (counts and closed
+  reason codes only); the LiveKit SFU can still read the transport.
+- **Native file pull is a lazy clipboard (like RDP's), consented at the
+  paste.** A controller's native Copy that leaves a plain file list on a
+  Windows host clipboard moves no bytes and asks nobody: the host keeps the
+  local paths (10 min TTL, one offer per controller, forgotten on revoke, on
+  the end of the grant, on leaving the room and on a newer Copy) and tells the
+  controller only a manifest. Names and sizes therefore reach the controller
+  BEFORE the sharer is asked; the controller already sees and steers that
+  window, but this is the one place a name leaves the host without a prompt
+  (paths and contents never do). The controller accepts a manifest only if it
+  matches its own Copy from the last 60 s and its local clipboard is
+  unchanged since, and publishes it on its system clipboard; a local paste
+  asks the host for each file, and the host asks its sharer once per offer, at
+  the first such request ("<name> pasted N files from you"). A paste inside
+  the controlled window is a plain local copy on the host and shows no prompt
+  (it could not be told apart from a deliberate pull, which is why consent
+  sits at the paste on the controller, not at the Copy). The grant is
+  re-checked at every request; folders are not offered.
 
 ## What is NOT enforced (known gaps)
 

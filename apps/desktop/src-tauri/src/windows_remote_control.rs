@@ -1516,7 +1516,7 @@ fn replay_uia_invoke(
     .inspect(|_| crate::remote_control::note_injection_route(crate::analytics::RemoteControlRoute::Uia))
 }
 
-fn with_uia<T>(operation: impl FnOnce(&IUIAutomation) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with_uia<T>(operation: impl FnOnce(&IUIAutomation) -> Result<T, String>) -> Result<T, String> {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let uia: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }

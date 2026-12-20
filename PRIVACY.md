@@ -30,7 +30,16 @@ you self-host, it is you.
 - **Where:** the LiveKit deployment your backend points at.
 - **What is sent:** your audio, your camera video if enabled, the contents of
   any window you share, telepointer coordinates, and remote-control input events
-  when you have granted or been granted control.
+  when you have granted or been granted control. Files move only between
+  the two people in a remote-control session (the SFU relays the bytes): files
+  you drop on a window you control reach the sharer only after the sharer
+  approves the listed batch. Files the sharer selects and copies (Ctrl+C) in a
+  window you control are different: their names and sizes are shown to you
+  (the controller) right after the copy, before anyone is asked, so your
+  clipboard can list them; their contents are sent only when you paste them
+  locally and the sharer approves that paste once. Nothing is sent when the
+  sharer pastes inside the same window. File names, paths and contents are
+  never logged or sent to Petal's telemetry.
 - **Encryption:** encrypted in transit (DTLS-SRTP). **Not end-to-end encrypted**
   — the SFU decrypts in order to route streams, so the SFU operator can in
   principle access media content. See [`SECURITY.md`](SECURITY.md).
@@ -128,7 +137,9 @@ contact any of these.
   location; `unknown` for a self-hosted server). Durations are sent as
   coarse buckets. Room
   names, identities, display names, window titles, device names, key codes,
-  clipboard contents, pointer coordinates and tokens are never sent.
+  clipboard contents, names/paths/contents of dropped files, drop
+  positions and target folders, pointer
+  coordinates and tokens are never sent.
 - **Anonymous id:** each install picks a random 128-bit id, stored locally
   (`analytics-id` in the app's data folder on desktop, `petal-analytics-id` in
   browser storage). It is not derived from your name, account or machine, and

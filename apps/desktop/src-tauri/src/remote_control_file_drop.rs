@@ -40,6 +40,8 @@ use crate::remote_file_transfer::{
 const KIND_REQUEST: &str = "request";
 const KIND_ANSWER: &str = "answer";
 const KIND_FILE: &str = "file";
+/// host -> viewer: what became of one file of a drop (saved or why not).
+const KIND_RESULT: &str = "result";
 pub(super) const KIND_OFFER: &str = "offer";
 pub(super) const KIND_FETCH: &str = "fetch";
 pub(super) const KIND_REVOKE: &str = "revoke";
@@ -74,6 +76,18 @@ pub(crate) struct DropAnswer {
     pub(crate) index: Option<usize>,
 }
 
+/// host -> viewer `result`: the outcome of one dropped file, so the viewer
+/// shows what really happened instead of "sent".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FileResult {
+    pub(crate) operation_id: String,
+    pub(crate) index: usize,
+    pub(crate) saved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+}
+
 /// Status for the local UI on either side. Counts and reason codes only.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +100,9 @@ pub(crate) struct FileDropStatus {
     pub(crate) file_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reason: Option<&'static str>,
+    /// Viewer, after the host's results: how many files the batch had.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) total_count: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -139,10 +156,16 @@ impl AcceptedDrop {
 
 /// Bytes of an accepted batch arrived: it is making progress.
 fn touch_batch(sender: &str, operation_id: &str, now: Instant) {
-    if let Some(batch) = accepted()
-        .lock_unpoisoned()
-        .get_mut(&(sender.to_string(), operation_id.to_string()))
-    {
+    touch_in(&mut accepted().lock_unpoisoned(), sender, operation_id, now);
+}
+
+fn touch_in(
+    map: &mut HashMap<AcceptedKey, AcceptedDrop>,
+    sender: &str,
+    operation_id: &str,
+    now: Instant,
+) {
+    if let Some(batch) = map.get_mut(&(sender.to_string(), operation_id.to_string())) {
         batch.last_progress = now;
     }
 }
@@ -174,11 +197,65 @@ fn outgoing() -> &'static Mutex<HashMap<String, OutgoingDrop>> {
     static M: OnceLock<Mutex<HashMap<String, OutgoingDrop>>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+/// Viewer: a drop whose files are being sent, waiting for the host's results.
+#[derive(Debug)]
+struct SentDrop {
+    role: &'static str,
+    target: String,
+    window_id: u32,
+    /// Per file: None = no result yet, Some(Ok) saved, Some(Err(reason)).
+    results: Vec<Option<Result<(), &'static str>>>,
+    created: Instant,
+}
+
+/// How long the viewer waits for the results of a drop it sent.
+const SENT_TTL: Duration = Duration::from_secs(30 * 60);
+
+fn sent_drops() -> &'static Mutex<HashMap<String, SentDrop>> {
+    static M: OnceLock<Mutex<HashMap<String, SentDrop>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record one result; Some((saved, total, first failure)) once all are in.
+fn note_result(
+    batch: &mut SentDrop,
+    index: usize,
+    outcome: Result<(), &'static str>,
+) -> Option<(usize, usize, Option<&'static str>)> {
+    let slot = batch.results.get_mut(index)?;
+    if slot.is_some() {
+        return None;
+    }
+    *slot = Some(outcome);
+    if batch.results.iter().any(Option::is_none) {
+        return None;
+    }
+    let saved = batch.results.iter().filter(|r| matches!(r, Some(Ok(())))).count();
+    let failure = batch.results.iter().find_map(|r| match r {
+        Some(Err(reason)) => Some(*reason),
+        _ => None,
+    });
+    Some((saved, batch.results.len(), failure))
+}
+
+/// Has the host already told us this file failed? Then stop sending it.
+fn sent_file_failed(operation_id: &str, index: usize) -> Option<&'static str> {
+    match sent_drops()
+        .lock_unpoisoned()
+        .get(operation_id)
+        .and_then(|b| b.results.get(index).copied().flatten())
+    {
+        Some(Err(reason)) => Some(reason),
+        _ => None,
+    }
+}
 /// Room left / all grants dropped: forget every batch on both sides.
 pub(crate) fn clear_all() {
     pending().lock_unpoisoned().clear();
     accepted().lock_unpoisoned().clear();
     outgoing().lock_unpoisoned().clear();
+    sent_drops().lock_unpoisoned().clear();
     super::file_pull::clear_all();
 }
 
@@ -210,6 +287,9 @@ pub(crate) enum StreamMeta {
         declared: usize,
     },
     Answer {
+        declared: usize,
+    },
+    Result {
         declared: usize,
     },
     Offer {
@@ -302,6 +382,16 @@ pub(crate) fn stream_meta(info: &livekit::ByteStreamInfo) -> Option<StreamMeta> 
             }
             Some(StreamMeta::Answer { declared })
         }
+        KIND_RESULT => {
+            if info.mime_type != JSON_MIME || attrs.len() != 1 {
+                return None;
+            }
+            let declared = usize::try_from(total).ok()?;
+            if !(1..=MAX_CONTROL_BODY_BYTES).contains(&declared) {
+                return None;
+            }
+            Some(StreamMeta::Result { declared })
+        }
         KIND_FILE => {
             if info.mime_type != FILE_MIME || attrs.len() != 4 {
                 return None;
@@ -388,6 +478,14 @@ pub(crate) fn on_stream_opened(
                 };
                 if generation.is_current() {
                     viewer_on_answer(&app, &sender_identity, &body);
+                }
+            }
+            StreamMeta::Result { declared } => {
+                let Some(body) = read_small_body(reader, declared).await else {
+                    return;
+                };
+                if generation.is_current() {
+                    viewer_on_result(&app, &sender_identity, &body);
                 }
             }
             StreamMeta::Offer {
@@ -892,6 +990,7 @@ pub(super) async fn answer_file_drop_inner(
         status,
         file_count: request.files.len(),
         reason,
+        total_count: None,
     };
     if matches!(request.kind, PendingKind::Pull) {
         return super::file_pull::host_answer(
@@ -1000,7 +1099,26 @@ fn claim_file_at(
     declared: u64,
     now: Instant,
 ) -> Result<(u32, DropFile, PathBuf), FileTransferError> {
-    let mut map = accepted().lock_unpoisoned();
+    claim_in(
+        &mut accepted().lock_unpoisoned(),
+        operation_id,
+        sender,
+        index,
+        grant_token,
+        declared,
+        now,
+    )
+}
+
+fn claim_in(
+    map: &mut HashMap<AcceptedKey, AcceptedDrop>,
+    operation_id: &str,
+    sender: &str,
+    index: usize,
+    grant_token: &str,
+    declared: u64,
+    now: Instant,
+) -> Result<(u32, DropFile, PathBuf), FileTransferError> {
     map.retain(|_, a| a.is_live(now));
     let batch = map
         .get_mut(&(sender.to_string(), operation_id.to_string()))
@@ -1107,6 +1225,7 @@ async fn on_file(
                     "file-transfer: dropped incoming file stream: {}",
                     error.code()
                 );
+                send_result(app, sender, &operation_id, index, Err(error.code()));
                 return;
             }
         };
@@ -1124,6 +1243,7 @@ async fn on_file(
     if !generation.is_current() || !still_valid {
         let _ = finish_file(sender, &operation_id, index, false);
         log::info!("file-transfer: dropped incoming file stream: not-authorized");
+        send_result(app, sender, &operation_id, index, Err("not-authorized"));
         return;
     }
     let temp = dest_dir.join(format!(".petal-incoming-{operation_id}-{index}.part"));
@@ -1133,7 +1253,7 @@ async fn on_file(
             .create_new(true)
             .open(&temp)
             .await
-            .map_err(|_| FileTransferError::NoFreeName)?;
+            .map_err(|_| FileTransferError::WriteFailed)?;
         let mut accounting = IncomingFile::new(declared);
         let mut last_touch = Instant::now();
         loop {
@@ -1149,12 +1269,12 @@ async fn on_file(
             accounting.accept_chunk(chunk.len())?;
             out.write_all(&chunk)
                 .await
-                .map_err(|_| FileTransferError::NoFreeName)?;
+                .map_err(|_| FileTransferError::WriteFailed)?;
         }
         accounting.finish()?;
         out.flush()
             .await
-            .map_err(|_| FileTransferError::NoFreeName)?;
+            .map_err(|_| FileTransferError::WriteFailed)?;
         Ok(())
     }
     .await;
@@ -1172,6 +1292,13 @@ async fn on_file(
             error.code()
         );
     }
+    send_result(
+        app,
+        sender,
+        &operation_id,
+        index,
+        placed.as_ref().map(|_| ()).map_err(|error| error.code()),
+    );
     if let Some((saved_count, total, done)) = finish_file(sender, &operation_id, index, saved) {
         if done {
             log::info!("file-transfer: batch for window {window_id} finished, {saved_count}/{total} file(s) saved");
@@ -1189,10 +1316,107 @@ async fn on_file(
                     },
                     file_count: saved_count,
                     reason: None,
+                    total_count: None,
                 },
             );
         }
     }
+}
+
+/// Tell the viewer what became of file `index` (fire and forget).
+fn send_result(
+    app: &AppHandle,
+    target: &str,
+    operation_id: &str,
+    index: usize,
+    outcome: Result<(), &'static str>,
+) {
+    let Ok(body) = serde_json::to_vec(&FileResult {
+        operation_id: operation_id.to_string(),
+        index,
+        saved: outcome.is_ok(),
+        reason: outcome.err().map(str::to_string),
+    }) else {
+        return;
+    };
+    let app = app.clone();
+    let target = target.to_string();
+    tauri::async_runtime::spawn(async move {
+        let Some(state) = app.try_state::<SessionState>() else {
+            return;
+        };
+        let Some((connection, _)) = state.inner().control_channel_snapshot() else {
+            return;
+        };
+        let mut attributes = HashMap::new();
+        attributes.insert("kind".to_string(), KIND_RESULT.to_string());
+        let options = livekit::StreamByteOptions {
+            topic: rft::REMOTE_FILE_TRANSFER_TOPIC.to_string(),
+            attributes,
+            destination_identities: vec![livekit::prelude::ParticipantIdentity(target)],
+            id: None,
+            mime_type: Some(JSON_MIME.to_string()),
+            name: Some(String::new()),
+            total_length: Some(body.len() as u64),
+        };
+        let _ = connection
+            .room()
+            .local_participant()
+            .send_bytes(body, options)
+            .await;
+    });
+}
+
+/// Viewer: the host reports one file of a drop we sent.
+fn viewer_on_result(app: &AppHandle, sender: &str, body: &[u8]) {
+    let Ok(result) = serde_json::from_slice::<FileResult>(body) else {
+        return;
+    };
+    record_result(app, Some(sender), result);
+}
+
+/// One file's outcome, from the host (`sender`) or our own failed send (None).
+fn record_result(app: &AppHandle, sender: Option<&str>, result: FileResult) {
+    let outcome = if result.saved {
+        Ok(())
+    } else {
+        Err(known_reason(result.reason.as_deref()))
+    };
+    let now = Instant::now();
+    let (finished, batch_info) = {
+        let mut map = sent_drops().lock_unpoisoned();
+        map.retain(|_, b| now.duration_since(b.created) < SENT_TTL);
+        let Some(batch) = map.get_mut(&result.operation_id) else {
+            return;
+        };
+        if sender.is_some_and(|sender| batch.target != sender) {
+            return;
+        }
+        let finished = note_result(batch, result.index, outcome);
+        let info = (batch.role, batch.window_id, batch.target.clone());
+        if finished.is_some() {
+            map.remove(&result.operation_id);
+        }
+        (finished, info)
+    };
+    let Some((saved, total, failure)) = finished else {
+        return;
+    };
+    let (role, window_id, target) = batch_info;
+    log::info!("file-transfer: host saved {saved}/{total} file(s) of a drop for window {window_id}");
+    emit_status(
+        app,
+        FileDropStatus {
+            role,
+            window_id,
+            peer_identity: target,
+            operation_id: result.operation_id,
+            status: if saved == total { "saved" } else { "partial" },
+            file_count: saved,
+            reason: failure,
+            total_count: Some(total),
+        },
+    );
 }
 
 /// Sharer answers the one prompt for a whole drop request.
@@ -1319,6 +1543,7 @@ pub async fn remote_file_drop_send(
             status: "awaitingConsent",
             file_count: request.files.len(),
             reason: None,
+            total_count: None,
         },
     );
     Ok(operation_id)
@@ -1336,6 +1561,15 @@ pub(super) fn known_reason(reason: Option<&str>) -> &'static str {
         Some("unknown-file") => "unknown-file",
         Some("unreadable") => "unreadable",
         Some("size-mismatch") => "size-mismatch",
+        Some("write-failed") => "write-failed",
+        Some("no-free-name") => "no-free-name",
+        Some("timed-out") => "timed-out",
+        Some("file-too-large") => "file-too-large",
+        Some("request-too-large") => "request-too-large",
+        Some("too-many-files") => "too-many-files",
+        Some("duplicate-name") => "duplicate-name",
+        Some("not-a-file") => "not-a-file",
+        Some(code) if code.starts_with("name-") => "bad-name",
         _ => "refused",
     }
 }
@@ -1366,6 +1600,7 @@ fn viewer_on_answer(app: &AppHandle, sender: &str, body: &[u8]) {
             status,
             file_count: count,
             reason,
+            total_count: None,
         };
     if !answer.accepted {
         log::info!(
@@ -1383,6 +1618,16 @@ fn viewer_on_answer(app: &AppHandle, sender: &str, body: &[u8]) {
         return;
     }
     emit_status(app, status("sending", None, batch.paths.len()));
+    sent_drops().lock_unpoisoned().insert(
+        answer.operation_id.clone(),
+        SentDrop {
+            role: batch.role,
+            target: batch.target.clone(),
+            window_id: batch.window_id,
+            results: vec![None; batch.paths.len()],
+            created: Instant::now(),
+        },
+    );
     let app = app.clone();
     let operation_id = answer.operation_id.clone();
     tauri::async_runtime::spawn(async move {
@@ -1394,6 +1639,20 @@ fn viewer_on_answer(app: &AppHandle, sender: &str, body: &[u8]) {
                 Err(reason) => {
                     log::info!("file-transfer: sending file {index} of a batch failed: {reason}");
                     failure = Some(reason);
+                    // A file the host already refused has its result; one that
+                    // never left gets ours, so the batch can still finish.
+                    if sent_file_failed(&operation_id, index).is_none() {
+                        record_result(
+                            &app,
+                            None,
+                            FileResult {
+                                operation_id: operation_id.clone(),
+                                index,
+                                saved: false,
+                                reason: Some(reason.to_string()),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -1402,6 +1661,11 @@ fn viewer_on_answer(app: &AppHandle, sender: &str, body: &[u8]) {
             "file-transfer: batch for window {} sent, {sent}/{total} file(s)",
             batch.window_id
         );
+        // The host's results tell the real outcome; "sent" only bridges the
+        // wait (and stays for an older host that sends no results).
+        if !sent_drops().lock_unpoisoned().contains_key(&operation_id) {
+            return;
+        }
         emit_status(
             &app,
             FileDropStatus {
@@ -1412,6 +1676,7 @@ fn viewer_on_answer(app: &AppHandle, sender: &str, body: &[u8]) {
                 status: if sent == total { "sent" } else { "partial" },
                 file_count: sent,
                 reason: failure,
+                total_count: None,
             },
         );
     });
@@ -1433,6 +1698,7 @@ async fn send_one_file(
         index,
         path,
         size,
+        &|| sent_file_failed(operation_id, index),
     )
     .await
 }
@@ -1447,6 +1713,7 @@ pub(super) async fn send_file_stream(
     index: usize,
     path: &std::path::Path,
     size: u64,
+    should_stop: &(dyn Fn() -> Option<&'static str> + Send + Sync),
 ) -> Result<(), &'static str> {
     let state = app.try_state::<SessionState>().ok_or("no-session")?;
     let (connection, _) = state
@@ -1482,6 +1749,10 @@ pub(super) async fn send_file_stream(
     let mut buffer = vec![0u8; CHUNK_BYTES];
     let mut remaining = size;
     while remaining > 0 {
+        if let Some(reason) = should_stop() {
+            let _ = writer.close_with_reason(reason).await;
+            return Err(reason);
+        }
         let want = usize::try_from(remaining.min(CHUNK_BYTES as u64)).unwrap_or(CHUNK_BYTES);
         let read = file
             .read(&mut buffer[..want])
@@ -1781,7 +2052,8 @@ mod tests {
             size: 1,
         };
         let t0 = Instant::now();
-        accepted().lock_unpoisoned().insert(
+        let mut map = HashMap::new();
+        map.insert(
             key.clone(),
             AcceptedDrop {
                 sender: "slow".into(),
@@ -1796,22 +2068,49 @@ mod tests {
         );
         let min = |m: u64| t0 + Duration::from_secs(m * 60);
         // File a takes 10 min, file b 10 more: 20 min after approval in total.
-        assert!(claim_file_at(op, "slow", 0, "t", 1, min(1)).is_ok());
-        touch_batch("slow", op, min(10));
-        accepted().lock_unpoisoned().get_mut(&key).unwrap().progress[0] = Some(true);
-        assert!(claim_file_at(op, "slow", 1, "t", 1, min(11)).is_ok());
-        touch_batch("slow", op, min(20));
-        accepted().lock_unpoisoned().get_mut(&key).unwrap().progress[1] = Some(true);
+        assert!(claim_in(&mut map, op, "slow", 0, "t", 1, min(1)).is_ok());
+        touch_in(&mut map, "slow", op, min(10));
+        map.get_mut(&key).unwrap().progress[0] = Some(true);
+        assert!(claim_in(&mut map, op, "slow", 1, "t", 1, min(11)).is_ok());
+        touch_in(&mut map, "slow", op, min(20));
+        map.get_mut(&key).unwrap().progress[1] = Some(true);
         assert!(
-            claim_file_at(op, "slow", 2, "t", 1, min(21)).is_ok(),
+            claim_in(&mut map, op, "slow", 2, "t", 1, min(21)).is_ok(),
             "21 min after approval, but it never stalled"
         );
-        accepted().lock_unpoisoned().get_mut(&key).unwrap().progress[2] = None;
+        map.get_mut(&key).unwrap().progress[2] = None;
         // Now nothing moves for 16 min: forgotten.
         assert_eq!(
-            claim_file_at(op, "slow", 2, "t", 1, min(37)).map(|c| c.0),
+            claim_in(&mut map, op, "slow", 2, "t", 1, min(37)).map(|c| c.0),
             Err(FileTransferError::UnknownFile)
         );
+    }
+
+    #[test]
+    fn the_viewer_counts_the_hosts_results_once_each() {
+        let mut batch = SentDrop {
+            role: "viewer",
+            target: "host".into(),
+            window_id: 1,
+            results: vec![None; 3],
+            created: Instant::now(),
+        };
+        assert_eq!(note_result(&mut batch, 0, Ok(())), None);
+        assert_eq!(note_result(&mut batch, 0, Err("write-failed")), None, "first word stands");
+        assert_eq!(note_result(&mut batch, 9, Ok(())), None, "unknown index");
+        assert_eq!(note_result(&mut batch, 2, Err("write-failed")), None);
+        assert_eq!(
+            note_result(&mut batch, 1, Ok(())),
+            Some((2, 3, Some("write-failed")))
+        );
+        let json = serde_json::to_string(&FileResult {
+            operation_id: "x".into(),
+            index: 1,
+            saved: false,
+            reason: Some("write-failed".into()),
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"operationId":"x","index":1,"saved":false,"reason":"write-failed"}"#);
     }
 
     #[test]

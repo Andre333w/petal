@@ -1356,6 +1356,8 @@ export type RemoteFileTransferStatus = {
     | 'failed';
   fileCount: number;
   reason?: string;
+  /** Viewer, from the host's per-file results: how many files the batch had. */
+  totalCount?: number;
 };
 
 

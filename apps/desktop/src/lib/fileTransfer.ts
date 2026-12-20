@@ -16,12 +16,16 @@ export function fileDropViewerMessage(status: RemoteFileTransferStatus): string 
       return `Sending ${files}…`;
     case 'sent':
       return `Sent ${files}.`;
-    case 'partial':
-      return `Only ${files} went through.`;
+    case 'partial': {
+      const why = fileTransferReasonText(status.reason);
+      return status.totalCount
+        ? `The sharer saved ${n} of ${status.totalCount} files${why ? `: ${why}` : '.'}`
+        : `Only ${files} went through${why ? `: ${why}` : '.'}`;
+    }
     case 'receiving':
       return `Receiving ${files}…`;
     case 'saved':
-      return `Saved ${files} to Downloads/Petal.`;
+      return `The sharer saved ${files}.`;
     case 'pullDenied':
       return status.reason === 'consent-timed-out'
         ? 'The sharer did not answer the copy request.'
@@ -33,12 +37,63 @@ export function fileDropViewerMessage(status: RemoteFileTransferStatus): string 
         ? 'The sharer did not answer the file request.'
         : status.reason === 'not-authorized'
           ? 'Files can be dropped only while you control this window.'
-          : 'The sharer declined the files.';
-    case 'failed':
-      return 'The files could not be sent.';
+          : status.reason === 'consent-denied' || !fileTransferReasonText(status.reason)
+            ? 'The sharer declined the files.'
+            : `The files were refused: ${fileTransferReasonText(status.reason)}.`;
+    case 'failed': {
+      const why = fileTransferReasonText(status.reason);
+      return why ? `The files could not be sent: ${why}.` : 'The files could not be sent.';
+    }
     default:
       return null;
   }
+}
+
+/** Plain words for a closed reason code (host result, refusal or local error). */
+export function fileTransferReasonText(reason: string | undefined | null): string | null {
+  switch (reason) {
+    case 'size-mismatch':
+      return 'the transfer broke off or the file changed';
+    case 'write-failed':
+      return "the sharer's disk did not accept the file";
+    case 'no-free-name':
+      return 'no free file name in the target folder';
+    case 'not-authorized':
+      return 'remote control ended';
+    case 'unknown-file':
+    case 'offer-expired':
+      return 'the sharer no longer expected the file';
+    case 'timed-out':
+      return 'the transfer stalled';
+    case 'no-destination':
+      return 'the target folder is gone';
+    case 'file-too-large':
+      return 'a file is larger than 512 MB';
+    case 'request-too-large':
+      return 'more than 2 GB at once';
+    case 'too-many-files':
+      return `more than ${MAX_DROP_FILES} files at once`;
+    case 'duplicate-name':
+      return 'two files have the same name';
+    case 'bad-name':
+      return 'a file name is not allowed on Windows';
+    case 'not-a-file':
+      return 'folders cannot be sent yet';
+    case 'unreadable':
+      return 'a file could not be read';
+    case 'too-many-pending':
+      return 'too many requests are waiting for the sharer';
+    default:
+      return null;
+  }
+}
+
+/** Banner text for a drop the viewer could not even send (`remote_file_drop_send` error). */
+export function fileDropSendErrorMessage(error: unknown): string {
+  const code = String(error);
+  const local = code.startsWith('name-') ? 'bad-name' : code;
+  const why = fileTransferReasonText(local);
+  return why ? `The files were not sent: ${why}.` : 'The files could not be sent.';
 }
 
 /** Local reason a drop cannot even be offered (null = go ahead). */

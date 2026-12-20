@@ -49,6 +49,10 @@ pub(crate) enum FileTransferError {
     SizeMismatch,
     NoFreeName,
     InvalidDropPoint,
+    /// Writing the file on the receiving disk failed (full, read-only...).
+    WriteFailed,
+    /// The sender no longer holds the control grant.
+    NotAuthorized,
 }
 
 impl FileTransferError {
@@ -71,6 +75,8 @@ impl FileTransferError {
             Self::SizeMismatch => "size-mismatch",
             Self::NoFreeName => "no-free-name",
             Self::InvalidDropPoint => "invalid-drop-point",
+            Self::WriteFailed => "write-failed",
+            Self::NotAuthorized => "not-authorized",
         }
     }
 }

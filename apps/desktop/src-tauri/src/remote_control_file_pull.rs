@@ -471,6 +471,7 @@ fn spawn_send(
             index,
             &path,
             size,
+            &|| None,
         )
         .await
         {
@@ -507,6 +508,7 @@ pub(super) async fn host_answer(
             status,
             file_count: count,
             reason,
+            total_count: None,
         };
     let deny = |reason: &'static str, app: &AppHandle| {
         host_offers().lock_unpoisoned().deny(operation_id);
@@ -886,6 +888,7 @@ pub(super) fn controller_on_answer(app: &AppHandle, sender: &str, answer: &DropA
                 status: "pullDenied",
                 file_count: 0,
                 reason: Some(reason),
+                total_count: None,
             },
         );
     }

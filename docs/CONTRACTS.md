@@ -1229,6 +1229,13 @@ longer only refused, but it also moves nothing and asks nobody:
 4. `revoke` (controller → host, JSON, same attributes; body `{operationId}`)
    is sent when the controller's clipboard no longer holds the offer.
 
+After each dropped file the host sends `result` (host → viewer, JSON, only a
+`kind` attribute; body `{operationId, index, saved, reason?}` with a closed
+reason code such as `size-mismatch`, `write-failed`, `no-free-name` or
+`not-authorized`). The viewer shows the saved count and the real reason from
+these; an older viewer ignores the kind, and with an older host the viewer
+stays at "sent".
+
 On a shared screen (`targetKind: "display"`, a whole screen and not a Petal
 View) a Copy request serves files only, and only with the full envelope: the
 host first checks that its foreground window is on the shared monitor (or is
@@ -1275,7 +1282,7 @@ Transport policy is authoritative in the contract fixture:
 | `copyRequest` | reliable | host | authenticated controller |
 | `clipboardTextStream` | reliable | one targeted native participant | active remote-control grant |
 | `fileDropRequest`, `fileDropStream` | reliable | host | active remote-control grant |
-| `fileDropAnswer` | reliable | controller | authenticated host |
+| `fileDropAnswer`, `fileDropResult` | reliable | controller | authenticated host |
 | `filePullOffer`, `filePullStream` | reliable | controller | authenticated host |
 | `filePullFetch`, `filePullRevoke` | reliable | host | active remote-control grant |
 | `inputBundle` (redundant input, below) | lossy | host | authenticated controller |

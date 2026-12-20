@@ -1,0 +1,112 @@
+/* Plugin provenance (plugins/README.md §2.7): plugin controls look like every
+   other control (no badge; the button's tooltip and accessible name say whose
+   it is), plugin popovers are a card captioned with the plugin and its
+   source, and right-click opens the plugin menu. Imported by BOTH clients
+   (apps/desktop/src/styles/app.css, web-harness/src/style.css); never
+   duplicate these rules per client. Colors are tokens only. */
+
+/* One complete card, like the meeting menus (`.meeting-menu`): the caption
+   is its first row and the plugin's frame sits inside the padding below. The
+   old caption was a full-width strip whose top corners the popover's radius
+   rounded away, so it read as a cut-off bar glued on top of the plugin.
+   Sized in shared/plugin-host/host.ts from POPOVER_INSET (surfaces.ts): the
+   frame keeps exactly the size the plugin declared. */
+.petal-plugin-popover {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  padding: 4px;
+  border: 1px solid var(--hairline-strong, rgba(255, 255, 255, 0.12));
+  border-radius: var(--radius-popover, 14px);
+  background: var(--popover-bg, var(--surface, #17191d));
+  box-shadow: var(--shadow-panel, 0 12px 32px rgba(0, 0, 0, 0.35));
+  overflow: hidden;
+}
+
+.petal-plugin-popover > iframe {
+  border-radius: var(--radius-control, 10px);
+}
+
+/* The caption is the host's own words on a box the PLUGIN sized, so it wraps
+   instead of clipping: `white-space: nowrap` plus the popover's
+   `overflow: hidden` hid it entirely at a declared width of 100 px. The
+   declared width is also clamped (surfaces.ts `popoverContentSize`), and
+   host.ts grows the popover when the caption takes a second line -- all three
+   together are what make "UI text must never truncate" true here. Text only,
+   no icon, set like `.meeting-menu-section-label`. */
+.petal-plugin-caption {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  min-height: 22px;
+  padding: 3px 6px;
+  box-sizing: border-box;
+  color: var(--text-dim, var(--text-muted));
+  font: 700 10px / 1.2 var(--font-ui, system-ui, sans-serif);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+  cursor: context-menu;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.petal-plugin-caption span {
+  min-width: 0;
+}
+
+.plugin-menu {
+  position: fixed;
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 188px;
+  max-width: min(280px, calc(100vw - 16px));
+  box-sizing: border-box;
+  padding: 6px;
+  border: 1px solid var(--hairline-strong, rgba(255, 255, 255, 0.12));
+  border-radius: var(--radius-popover, 14px);
+  background: var(--popover-bg, var(--surface, #17191d));
+  box-shadow: var(--shadow-panel, 0 12px 32px rgba(0, 0, 0, 0.35));
+}
+
+.plugin-menu-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px 4px;
+  color: var(--text-dim, var(--text-muted));
+  font: 700 10px / 1.1 var(--font-ui, system-ui, sans-serif);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+}
+
+.plugin-menu-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 40px;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--radius-chip, 6px);
+  background: transparent;
+  color: var(--text-strong, var(--text-primary));
+  font: 600 var(--text-micro, 12px) / 1.2 var(--font-ui, system-ui, sans-serif);
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.plugin-menu-row:hover,
+.plugin-menu-row:focus-visible {
+  background: var(--fill-strong, rgba(255, 255, 255, 0.1));
+  color: var(--text-primary);
+}
+
+.plugin-menu-row:focus-visible {
+  outline: var(--focus-ring-width, 2px) solid var(--focus-ring, #6e8bff);
+  outline-offset: -2px;
+}

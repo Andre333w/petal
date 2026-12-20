@@ -6,7 +6,11 @@
   import { onDestroy, onMount } from 'svelte';
   import { page } from '$app/state';
   import { invoke } from '@tauri-apps/api/core';
-  import { fileDropBlockedMessage, fileDropViewerMessage } from '#lib/fileTransfer.js';
+  import {
+    fileDropBlockedMessage,
+    fileDropSendErrorMessage,
+    fileDropViewerMessage
+  } from '#lib/fileTransfer.js';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { beginCompositorResizeDrag, type CompositorResizeDirection } from '#lib/compositorResize.js';
   import {
@@ -160,8 +164,8 @@
         x,
         y
       });
-    } catch {
-      showFileDrop('Only plain files can be dropped (no folders).');
+    } catch (error) {
+      showFileDrop(fileDropSendErrorMessage(error));
     }
   }
   let overlayWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 0);

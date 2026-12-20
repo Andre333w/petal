@@ -2080,6 +2080,12 @@
       "authority": "authenticatedHost"
     },
     {
+      "packet": "fileDropResult",
+      "reliability": "reliable",
+      "destination": "controller",
+      "authority": "authenticatedHost"
+    },
+    {
       "packet": "redundantInputBundle",
       "reliability": "lossy",
       "destination": "host",

@@ -10,6 +10,7 @@ import { COMMANDS, EVENTS } from '../src/lib/ipc.ts';
 import {
   MAX_DROP_FILES,
   fileDropBlockedMessage,
+  fileDropSendErrorMessage,
   fileDropViewerMessage,
   formatFileSize,
   freeTransferLabel,
@@ -26,6 +27,23 @@ const compositorRs = read('../src-tauri/src/windows_compositor.rs');
 
 const status = (s: string, extra: Record<string, unknown> = {}) =>
   ({ role: 'viewer', windowId: 1, peerIdentity: 'h', operationId: 'x', status: s, fileCount: 2, ...extra }) as never;
+
+test('viewer banner shows what the host really saved and why not', () => {
+  assert.equal(fileDropViewerMessage(status('saved', { fileCount: 2, totalCount: 2 })), 'The sharer saved 2 files.');
+  assert.equal(
+    fileDropViewerMessage(status('partial', { fileCount: 1, totalCount: 3, reason: 'write-failed' })),
+    "The sharer saved 1 of 3 files: the sharer's disk did not accept the file"
+  );
+  assert.equal(
+    fileDropViewerMessage(status('denied', { reason: 'file-too-large' })),
+    'The files were refused: a file is larger than 512 MB.'
+  );
+  assert.equal(fileDropSendErrorMessage('file-too-large'), 'The files were not sent: a file is larger than 512 MB.');
+  assert.equal(fileDropSendErrorMessage('not-a-file'), 'The files were not sent: folders cannot be sent yet.');
+  assert.equal(fileDropSendErrorMessage('name-reserved-on-windows'), 'The files were not sent: a file name is not allowed on Windows.');
+  assert.equal(fileDropSendErrorMessage('publish file-drop request: x'), 'The files could not be sent.');
+  assert.doesNotMatch(controlRoute, /Only plain files can be dropped/);
+});
 
 test('viewer banner copy uses counts and never a name', () => {
   assert.equal(fileDropViewerMessage(status('awaitingConsent')), 'Asking to send 2 files…');

@@ -24950,6 +24950,12 @@ mod tests {
                 "authenticatedHost",
             ),
             (
+                "fileDropResult",
+                "reliable",
+                "controller",
+                "authenticatedHost",
+            ),
+            (
                 "redundantInputBundle",
                 "lossy",
                 "host",

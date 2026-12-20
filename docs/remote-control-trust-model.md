@@ -211,6 +211,12 @@ enabled*.
   grant or leaving the room forgets pending and accepted batches. Names, paths
   and contents are not logged or sent in status/telemetry (counts and closed
   reason codes only); the LiveKit SFU can still read the transport.
+- **Native file pull is the consented B→A counterpart.** A controller's
+  native Copy that leaves a plain file list on a Windows host clipboard makes
+  the host ask its sharer once for exactly those files; nothing is read or
+  sent before Allow, the grant is re-checked at approval, and the controller
+  accepts only an offer tied to its own Copy from the last 60 s. Folders are
+  not offered; names and sizes reach the controller, paths never do.
 
 ## What is NOT enforced (known gaps)
 

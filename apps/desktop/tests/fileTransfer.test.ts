@@ -80,3 +80,17 @@ test('file-drop code never logs names or paths', () => {
     assert.doesNotMatch(line, /\.name|path|file_name/, line.trim());
   }
 });
+
+test('pull (feature 2): controller copy messages and one consent per copied batch', () => {
+  assert.equal(fileDropViewerMessage(status('receiving')), 'Receiving 2 files…');
+  assert.equal(fileDropViewerMessage(status('saved')), 'Saved 2 files to Downloads/Petal.');
+  assert.equal(fileDropViewerMessage(status('pullDenied', { reason: 'consent-denied' })), 'The sharer declined to share the copied files.');
+  assert.match(consentRoute, /current\?\.kind === 'fileDrop' \|\| current\?\.kind === 'filePull'/);
+  assert.match(consentRoute, /wants to copy/);
+  // The host offers only after consent; the controller accepts only its own Copy.
+  assert.match(fileDropRs, /kind: PendingKind::Pull \{ paths, sizes \}/);
+  assert.match(fileDropRs, /take_expected_pull\(&request\.operation_id, sender, window_id, &grant_token\)/);
+  const rc = read('../src-tauri/src/remote_control.rs');
+  assert.match(rc, /file_drop::expect_pull\(&operation_id, &target_user_id, window_id, &grant_token\);/);
+  assert.match(rc, /Err\(remote_clipboard::ClipboardError::FileTransfer\) => \{/);
+});

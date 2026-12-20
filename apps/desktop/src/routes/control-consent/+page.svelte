@@ -44,7 +44,10 @@
 
   const current = $derived(queue[0] ?? null);
   const isEscalation = $derived(current?.kind === 'fullControlEscalation');
-  const fileDrop = $derived(current?.kind === 'fileDrop' ? current : null);
+  const fileDrop = $derived(
+    current?.kind === 'fileDrop' || current?.kind === 'filePull' ? current : null
+  );
+  const isPull = $derived(current?.kind === 'filePull');
   const fileDropTotal = $derived(fileDrop ? fileDrop.files.reduce((sum, f) => sum + f.size, 0) : 0);
   const secondsLeft = $derived(
     current ? Math.max(0, Math.ceil((current.expiresAt - now) / 1000)) : 0
@@ -111,7 +114,7 @@
     // prevents a queued reveal from leaving a transparent panel behind.
     await dismiss();
     try {
-      if (req.kind === 'fileDrop') {
+      if (req.kind === 'fileDrop' || req.kind === 'filePull') {
         await invoke(COMMANDS.remoteControlAnswerFileDrop, {
           operationId: req.operationId,
           approve
@@ -138,7 +141,7 @@
       );
     } finally {
       answering = false;
-      if (req.kind === 'fileDrop') {
+      if (req.kind === 'fileDrop' || req.kind === 'filePull') {
         dropFileRequest(req.operationId);
       } else {
         drop(req.windowId, req.controllerId, req.kind);
@@ -148,7 +151,9 @@
 
   function dropFileRequest(operationId: string) {
     const before = queue.length;
-    queue = queue.filter((q) => !(q.kind === 'fileDrop' && q.operationId === operationId));
+    queue = queue.filter(
+      (q) => !((q.kind === 'fileDrop' || q.kind === 'filePull') && q.operationId === operationId)
+    );
     if (queue.length !== before) {
       presentationGeneration += 1;
       if (queue.length === 0) void dismiss();
@@ -201,7 +206,7 @@
       // expiry never invokes a mode change.
       const expired = queue.filter((q) => q.expiresAt <= now);
       for (const q of expired) {
-        if (q.kind === 'fileDrop') dropFileRequest(q.operationId);
+        if (q.kind === 'fileDrop' || q.kind === 'filePull') dropFileRequest(q.operationId);
         else drop(q.windowId, q.controllerId, q.kind);
       }
     }, 250);
@@ -251,11 +256,13 @@
       role="alertdialog"
       aria-labelledby="consent-title"
       aria-describedby="consent-detail"
-      aria-label={fileDrop ? 'File transfer request' : isEscalation ? 'Full control request' : 'Remote control request'}
+      aria-label={isPull ? 'File copy request' : fileDrop ? 'File transfer request' : isEscalation ? 'Full control request' : 'Remote control request'}
     >
       <div class="copy">
         <p class="title" id="consent-title">
-          {#if fileDrop}
+          {#if fileDrop && isPull}
+            <span class="name">{requesterLabel}</span> wants to copy {fileDrop.files.length === 1 ? '1 file' : `${fileDrop.files.length} files`} from you ({formatFileSize(fileDropTotal)})
+          {:else if fileDrop}
             <span class="name">{requesterLabel}</span> wants to send you {fileDrop.files.length === 1 ? '1 file' : `${fileDrop.files.length} files`} ({formatFileSize(fileDropTotal)})
           {:else if isEscalation}
             <span class="name">{requesterLabel}</span> requested full control of <span class="window">{windowLabel}</span>
@@ -264,7 +271,9 @@
           {/if}
         </p>
         <p class="detail" id="consent-detail">
-          {#if fileDrop}
+          {#if fileDrop && isPull}
+            They copied these files in your shared window; Allow sends them a copy. Denies automatically in {secondsLeft}s.
+          {:else if fileDrop}
             They will be saved to Downloads/Petal; nothing is replaced. Denies automatically in {secondsLeft}s.
           {:else if isEscalation}
             They already have cursor-preserving control. Full control lets them move your pointer while controlling this window. Denies automatically in {secondsLeft}s.

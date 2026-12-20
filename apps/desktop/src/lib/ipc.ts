@@ -1297,6 +1297,18 @@ export type ControlConsentRequestedEvent =
       operationId: string;
       /** Shown to the sharer only; never logged. */
       files: { name: string; size: number }[];
+    }
+  | {
+      /** One prompt for a batch of the sharer's own files a controller copied (feature 2). */
+      kind: 'filePull';
+      windowId: number;
+      controllerId: string;
+      controllerName: string;
+      windowTitle?: string;
+      timeoutMs: number;
+      operationId: string;
+      /** Shown to the sharer only; never logged. */
+      files: { name: string; size: number }[];
     };
 
 /** Mirrors `remote_control::file_drop::FileDropStatus`. Counts and closed
@@ -1306,7 +1318,16 @@ export type RemoteFileTransferStatus = {
   windowId: number;
   peerIdentity: string;
   operationId: string;
-  status: 'awaitingConsent' | 'sending' | 'sent' | 'receiving' | 'saved' | 'partial' | 'denied' | 'failed';
+  status:
+    | 'awaitingConsent'
+    | 'sending'
+    | 'sent'
+    | 'receiving'
+    | 'saved'
+    | 'partial'
+    | 'denied'
+    | 'pullDenied'
+    | 'failed';
   fileCount: number;
   reason?: string;
 };

@@ -2700,6 +2700,8 @@ pub(crate) enum ControlConsentPromptKind {
     FullControlEscalation,
     /// One prompt for a whole batch of files dropped by a controller.
     FileDrop,
+    /// One prompt for a batch of this host's files a controller copied.
+    FilePull,
 }
 
 /// `control-consent-requested` event payload (mirrors
@@ -5723,7 +5725,28 @@ fn execute_host_clipboard_copy(
             if !is_authorized_input(&message) {
                 return None;
             }
-            let bytes = clipboard.read_transfer_text().ok()?;
+            let bytes = match clipboard.read_transfer_text() {
+                Ok(bytes) => bytes,
+                // Feature 2: copied files are offered (after the sharer's
+                // consent) instead of refused. Windows hosts only for now.
+                #[cfg(target_os = "windows")]
+                Err(remote_clipboard::ClipboardError::FileTransfer) => {
+                    if let (Some(paths), Some(token)) =
+                        (remote_clipboard::read_file_list(), message.grant_token.as_deref())
+                    {
+                        file_drop::host_offer_pull(
+                            app,
+                            &message.controller_id,
+                            message.window_id,
+                            token,
+                            &operation_id,
+                            paths,
+                        );
+                    }
+                    return None;
+                }
+                Err(_) => return None,
+            };
             #[cfg(feature = "cockpit-privileged")]
             cockpit_ledger::record_clipboard_replay(
                 message.window_id,
@@ -6791,6 +6814,8 @@ pub async fn remote_clipboard_copy(
         local_clipboard_sequence,
         expires_at: now + remote_clipboard::REMOTE_CLIPBOARD_OPERATION_TTL,
     });
+    // Feature 2: if the host's Copy selects files, it may offer them back.
+    file_drop::expect_pull(&operation_id, &target_user_id, window_id, &grant_token);
     let capable_target = share_instance_id.is_some();
     let request = RemoteClipboardCopyRequest {
         v: VERSION,
@@ -24764,6 +24789,24 @@ mod tests {
                 "reliable",
                 "host",
                 "authenticatedRemoteControlGrant",
+            ),
+            (
+                "filePullOffer",
+                "reliable",
+                "controller",
+                "authenticatedHost",
+            ),
+            (
+                "filePullAnswer",
+                "reliable",
+                "host",
+                "authenticatedRemoteControlGrant",
+            ),
+            (
+                "filePullStream",
+                "reliable",
+                "controller",
+                "authenticatedHost",
             ),
             (
                 "redundantInputBundle",

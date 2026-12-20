@@ -1191,6 +1191,19 @@ step and every other attribute set is exact:
   contents are never logged or sent in status/telemetry; only counts and
   closed reason codes are.
 
+Pull (feature 2, Windows hosts): a native Copy request whose host clipboard
+ends up holding a plain file list (CF_HDROP) is no longer only refused. The
+host asks its user once for the listed files (consent prompt kind
+`filePull`, 30 s, timeout denies) and on approval sends `offer` (host →
+controller, MIME `application/json`, attributes `kind`, `windowId`,
+`grantToken`; body as `request`, with the Copy's `operationId`). The
+controller accepts only an offer matching its own Copy from the last 60 s
+(operation id, host, window, grant token), replies with `answer`, and the
+host then sends one `file` stream per file to the controller, which saves
+them under the same rules in its own `Downloads/Petal`. Folders are not
+offered yet. A refused or timed-out pull is reported to the controller as an
+`answer` with `accepted: false`; the text clipboard contract is unchanged.
+
 Browser peers do not implement this extension and ignore the topic.
 
 The machine-readable contract entries are `remoteClipboardMessages`,
@@ -1212,6 +1225,8 @@ Transport policy is authoritative in the contract fixture:
 | `clipboardTextStream` | reliable | one targeted native participant | active remote-control grant |
 | `fileDropRequest`, `fileDropStream` | reliable | host | active remote-control grant |
 | `fileDropAnswer` | reliable | controller | authenticated host |
+| `filePullOffer`, `filePullStream` | reliable | controller | authenticated host |
+| `filePullAnswer` | reliable | host | active remote-control grant |
 | `inputBundle` (redundant input, below) | lossy | host | authenticated controller |
 
 The exact machine-readable matrix is

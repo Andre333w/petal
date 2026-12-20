@@ -17,7 +17,17 @@ export function fileDropViewerMessage(status: RemoteFileTransferStatus): string 
     case 'sent':
       return `Sent ${files}.`;
     case 'partial':
-      return `Only ${files} could be sent.`;
+      return `Only ${files} went through.`;
+    case 'receiving':
+      return `Receiving ${files}…`;
+    case 'saved':
+      return `Saved ${files} to Downloads/Petal.`;
+    case 'pullDenied':
+      return status.reason === 'consent-timed-out'
+        ? 'The sharer did not answer the copy request.'
+        : status.reason === 'consent-denied'
+          ? 'The sharer declined to share the copied files.'
+          : 'The copied files could not be shared.';
     case 'denied':
       return status.reason === 'consent-timed-out'
         ? 'The sharer did not answer the file request.'

@@ -38,7 +38,10 @@ you self-host, it is you.
   (the controller) right after the copy, before anyone is asked, so your
   clipboard can list them; their contents are sent only when you paste them
   locally and the sharer approves that paste once. Nothing is sent when the
-  sharer pastes inside the same window. File names, paths and contents are
+  sharer pastes inside the same window. A sharer on Windows can turn these
+  approvals off for one share ("Free file transfer" in the share options
+  menu, off by default); files then move both ways without asking until it is
+  turned off or the share ends. File names, paths and contents are
   never logged or sent to Petal's telemetry.
 - **Encryption:** encrypted in transit (DTLS-SRTP). **Not end-to-end encrypted**
   — the SFU decrypts in order to route streams, so the SFU operator can in

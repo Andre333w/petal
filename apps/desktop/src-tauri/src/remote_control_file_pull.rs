@@ -394,6 +394,14 @@ fn ask_consent(
             destination: DropDestination::Downloads,
         },
     );
+    if file_drop::skips_question(state, window_id) {
+        log::info!(
+            "file-transfer: first fetch of an offer of {} file(s) from window {window_id}; free transfer is on, not asking",
+            files.len()
+        );
+        file_drop::approve_without_question(app, operation_id.to_string());
+        return;
+    }
     log::info!(
         "file-transfer: first fetch of an offer of {} file(s) from window {window_id}; asking the sharer",
         files.len()

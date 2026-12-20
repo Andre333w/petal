@@ -58,6 +58,25 @@ test('IPC names match the Rust commands and event', () => {
   assert.equal(libRs.match(/remote_control::file_drop::remote_control_answer_file_drop,/g)?.length, 2);
 });
 
+test('free file transfer (feature 4b) skips only the question, never the checks', () => {
+  assert.equal(COMMANDS.shareFreeFileTransfer, 'share_free_file_transfer');
+  assert.equal(COMMANDS.setShareFreeFileTransfer, 'set_share_free_file_transfer');
+  assert.equal(libRs.match(/remote_control::file_drop::share_free_file_transfer,/g)?.length, 2);
+  assert.equal(libRs.match(/remote_control::file_drop::set_share_free_file_transfer,/g)?.length, 2);
+  const pullRs = read('../src-tauri/src/remote_control_file_pull.rs');
+  const request = fileDropRs.slice(fileDropRs.indexOf('fn host_on_request'), fileDropRs.indexOf('fn skips_question'));
+  const order = ['sender_holds_grant(', 'pending()', 'skips_question(', 'emit("control-consent-requested"'];
+  const at = order.map((needle) => request.indexOf(needle));
+  assert.ok(at.every((i) => i >= 0), JSON.stringify(at));
+  assert.deepEqual([...at].sort((a, b) => a - b), at, 'grant, then pending entry, then the mode, then the prompt');
+  const ask = pullRs.slice(pullRs.indexOf('fn ask_consent'));
+  assert.ok(ask.indexOf('skips_question(') > 0);
+  assert.ok(ask.indexOf('skips_question(') < ask.indexOf('emit("control-consent-requested"'));
+  // Approval goes through the sharer's own answer path, which checks again.
+  const approve = fileDropRs.slice(fileDropRs.indexOf('fn approve_without_question'), fileDropRs.indexOf('pub fn share_free_file_transfer'));
+  assert.match(approve, /answer_file_drop_inner\(&app, &operation_id, true,/);
+});
+
 test('the control overlay sends drops only through the grant-checked command', () => {
   assert.match(controlRoute, /listen<RemoteFileDropEvent>\(EVENTS\.remoteFileDrop,/);
   assert.equal(EVENTS.remoteFileDrop, 'remote-file-drop');

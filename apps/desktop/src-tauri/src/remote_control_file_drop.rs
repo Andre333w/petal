@@ -555,6 +555,14 @@ fn host_on_request(
             },
         );
     }
+    if skips_question(state, window_id) {
+        log::info!(
+            "file-transfer: drop request ({} file(s)) for window {window_id}; free transfer is on, not asking",
+            request.files.len()
+        );
+        approve_without_question(app, operation_id);
+        return;
+    }
     log::info!(
         "file-transfer: drop request ({} file(s)) for window {window_id}; asking the sharer",
         request.files.len()
@@ -578,6 +586,61 @@ fn host_on_request(
             answer_file_drop_inner(&app, &operation_id, false, "consent-timed-out").await;
         }
     });
+}
+
+/// Free file transfer (feature 4b): the sharer switched the question off for
+/// this one live share. Everything else a request must pass is unchanged.
+#[cfg(target_os = "windows")]
+pub(super) fn skips_question(state: &SessionState, window_id: u32) -> bool {
+    state.share_free_file_transfer(window_id)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn skips_question(_state: &SessionState, _window_id: u32) -> bool {
+    false
+}
+
+/// Answer a pending request as if the sharer had clicked Allow. Goes through
+/// the same path, so the grant and the destination are checked again.
+pub(super) fn approve_without_question(app: &AppHandle, operation_id: String) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        answer_file_drop_inner(&app, &operation_id, true, "consent-denied").await;
+    });
+}
+
+/// Is free file transfer on for this share? (The sharer's share menu.)
+#[tauri::command]
+pub fn share_free_file_transfer(state: tauri::State<'_, SessionState>, window_id: u32) -> bool {
+    skips_question(state.inner(), window_id)
+}
+
+/// The sharer turns free file transfer on or off for one live share. Returns
+/// the resulting value; an unknown share stays off.
+#[tauri::command]
+pub fn set_share_free_file_transfer(
+    state: tauri::State<'_, SessionState>,
+    window_id: u32,
+    enabled: bool,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(previous) = state.set_share_free_file_transfer(window_id, enabled) else {
+            return false;
+        };
+        if previous != enabled {
+            log::info!(
+                "file-transfer: free transfer for window {window_id} turned {} by the sharer",
+                if enabled { "ON" } else { "OFF" }
+            );
+        }
+        enabled
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (state, window_id, enabled);
+        false
+    }
 }
 
 async fn send_answer(

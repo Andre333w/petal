@@ -18,6 +18,8 @@ export interface ShareOptionsMenuActions {
   onPosition?(value: HoverTabPosition): void;
   /** Flip the per-share remote-control lock. `allowed` is the NEW value. */
   onRemoteControlAllowed?(allowed: boolean): void;
+  /** Flip free file transfer for this share. `enabled` is the NEW value. */
+  onFreeFileTransfer?(enabled: boolean): void;
   /** Flip explicit output-audio consent for the menu's captured target. */
   onShareAudio?(enabled: boolean): void;
   /** Pick the next share's frame-rate ceiling (Windows). */
@@ -51,6 +53,10 @@ export function dispatchShareOptionsMenuEntry(
     case 'remote-control-allowed':
       return entry.enabled && actions.onRemoteControlAllowed
         ? () => actions.onRemoteControlAllowed?.(!entry.checked)
+        : undefined;
+    case 'free-file-transfer':
+      return entry.enabled && actions.onFreeFileTransfer
+        ? () => actions.onFreeFileTransfer?.(!entry.checked)
         : undefined;
     case 'share-audio':
       return entry.enabled && actions.onShareAudio
@@ -126,6 +132,7 @@ export async function popupShareOptionsMenu(
             action: dispatchShareOptionsMenuEntry(entry, actions)
           });
         case 'remote-control-allowed':
+        case 'free-file-transfer':
         case 'share-audio':
         case 'fps':
         case 'cursor-in-video':

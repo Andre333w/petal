@@ -232,6 +232,18 @@ enabled*.
   (it could not be told apart from a deliberate pull, which is why consent
   sits at the paste on the controller, not at the Copy). The grant is
   re-checked at every request; folders are not offered.
+- **Free file transfer is the sharer's per-share opt-out of those two
+  questions.** On a Windows host the share options menu has a "Free file
+  transfer" item. It is off for every new share, held in the native share
+  record (so it ends with the share and is never saved), and only the
+  sharer's own menu can change it: nothing on the wire sets, requests or
+  reveals it. While it is on, a drop and the first fetch of a pull are
+  answered as if the sharer had clicked Allow, through the same code path, so
+  the grant, the name and size rules, the destination and the no-overwrite
+  placement are checked exactly as before. What it gives up is the human
+  check: whoever holds the grant on that share can add files to, and take
+  files from, the places the share reaches without the sharer being asked.
+  Turning it off affects the next request; a batch already approved finishes.
 
 ## What is NOT enforced (known gaps)
 

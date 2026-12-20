@@ -203,6 +203,8 @@ export const COMMANDS = {
   setShareControlMode: 'set_share_control_mode',
   setShareRemoteControlAllowed: 'set_share_remote_control_allowed',
   shareRemoteControlAllowed: 'share_remote_control_allowed',
+  setShareFreeFileTransfer: 'set_share_free_file_transfer',
+  shareFreeFileTransfer: 'share_free_file_transfer',
   sharedWindowIds: 'shared_window_ids',
   startTestCockpit: 'start_test_cockpit',
   startCameraPublish: 'start_camera_publish_command',
@@ -2077,6 +2079,8 @@ export interface CommandArgs {
   [COMMANDS.setShareControlMode]: { windowId: number; controlMode?: string };
   [COMMANDS.setShareRemoteControlAllowed]: { windowId: number; allowed: boolean };
   [COMMANDS.shareRemoteControlAllowed]: { windowId: number };
+  [COMMANDS.setShareFreeFileTransfer]: { windowId: number; enabled: boolean };
+  [COMMANDS.shareFreeFileTransfer]: { windowId: number };
   [COMMANDS.shareAudioState]: { windowId: number };
   [COMMANDS.shareCaptureOptions]: { windowId: number };
   [COMMANDS.setShareFps]: { windowId: number; fps: number };
@@ -2217,6 +2221,8 @@ export interface CommandReturns {
   [COMMANDS.remoteClipboardPaste]: void;
   [COMMANDS.remoteFileDropSend]: string;
   [COMMANDS.remoteControlAnswerFileDrop]: boolean;
+  [COMMANDS.setShareFreeFileTransfer]: boolean;
+  [COMMANDS.shareFreeFileTransfer]: boolean;
   [COMMANDS.remoteControlAnswerConsent]: boolean;
   [COMMANDS.remoteControlSetActive]: boolean;
   [COMMANDS.regionPlacementActive]: boolean;

@@ -745,6 +745,16 @@
     }
   }
 
+  // Free file transfer lives in the native share record; the menu re-reads it
+  // on every open, so nothing is cached here that could misstate a permission.
+  async function setShareFreeFileTransfer(windowId: number, enabled: boolean) {
+    try {
+      await invoke<boolean>(COMMANDS.setShareFreeFileTransfer, { windowId, enabled });
+    } catch (error) {
+      console.error(`set_share_free_file_transfer(${windowId}) failed`, error);
+    }
+  }
+
   async function onSetShareMode(mode: 'cursorPreserving' | 'fullControl') {
     const windowId = currentWindowId;
     if (windowId === null || !sharedWindows.has(windowId)) return;
@@ -921,6 +931,7 @@
     let windowsCapture: ShareCaptureOptions | undefined;
     let liveAction: LiveMenuAction | null = null;
     let liveSlateRemainingS: number | null = null;
+    let freeFileTransfer: boolean | null = null;
     if (menuWindowId !== null) {
       liveAction = await invoke<LiveMenuAction | null>(COMMANDS.streamMenuAction, {
         windowId: menuWindowId
@@ -944,6 +955,9 @@
         windowsCapture = await invoke<ShareCaptureOptions>(COMMANDS.shareCaptureOptions, {
           windowId: menuWindowId
         });
+        freeFileTransfer = await invoke<boolean>(COMMANDS.shareFreeFileTransfer, {
+          windowId: menuWindowId
+        }).catch(() => false);
       }
     }
     await invoke(COMMANDS.setHoverTabMenuOpen, { open: true }).catch(() => {});
@@ -967,7 +981,8 @@
         shareAudio.available,
         windowsCapture,
         liveAction,
-        liveSlateRemainingS
+        liveSlateRemainingS,
+        freeFileTransfer
       );
       const placement = keyboardInvocation && actionButton
         ? (() => {
@@ -986,6 +1001,9 @@
         onDebug: () => void openDebugCockpit(),
         onPosition: (value) => void selectPosition(value as HoverTabPosition),
         onRemoteControlAllowed: (allowed) => void onSetShareRemoteControlAllowed(allowed),
+        onFreeFileTransfer: (enabled) => {
+          if (menuWindowId !== null) void setShareFreeFileTransfer(menuWindowId, enabled);
+        },
         onShareAudio: (enabled) => {
           if (menuWindowId !== null) void setShareAudioForTarget(menuWindowId, enabled);
         },

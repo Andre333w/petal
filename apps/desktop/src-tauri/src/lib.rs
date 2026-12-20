@@ -186,6 +186,8 @@ mod updater;
 // Tiny quit command (issue #20) -- best-effort leave_room + app.exit(0).
 mod quit;
 mod remote_clipboard;
+#[allow(dead_code)] // stage 1: wired into the receiver and the drop route in the next commits
+mod remote_file_transfer;
 mod remote_control;
 mod remote_control_core;
 mod remote_control_redundant;

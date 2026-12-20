@@ -2395,6 +2395,7 @@ pub(crate) async fn create_window(
     let close_label = label.clone();
     let resize_key = key.clone();
     let overlay_move_key = key.clone();
+    probe_drag_drop(&window, "surface");
     let _ = window.on_window_event(move |event| {
         match event {
             WindowEvent::Destroyed => {
@@ -2444,6 +2445,32 @@ pub(crate) async fn create_window(
 /// Create the pointer overlay webview for a remote window (idempotent per
 /// key). Built on the MAIN thread like the surface window — WebView2 cannot
 /// be constructed on the tracker/sender threads.
+/// SONDA ETAPU 0 (przesyl plikow, tymczasowa): czy upuszczenie pliku z Eksploratora na zdalne okno dociera do
+/// ktoregos z trzech okien udostepnienia. Tylko z PETAL_PROBE_DRAGDROP=1; loguje rodzaj zdarzenia, okno, liczbe
+/// plikow i pozycje - NIGDY nazw ani sciezek (PRIVACY.md).
+fn probe_drag_drop(window: &tauri::WebviewWindow, which: &'static str) {
+    if std::env::var("PETAL_PROBE_DRAGDROP").ok().as_deref() != Some("1") {
+        return;
+    }
+    let _ = window.on_window_event(move |event| {
+        if let WindowEvent::DragDrop(dd) = event {
+            match dd {
+                tauri::DragDropEvent::Enter { paths, position } => {
+                    log::info!("probe-dragdrop: {which} enter files={} at={:?}", paths.len(), position)
+                }
+                tauri::DragDropEvent::Over { position } => {
+                    log::debug!("probe-dragdrop: {which} over at={:?}", position)
+                }
+                tauri::DragDropEvent::Drop { paths, position } => {
+                    log::info!("probe-dragdrop: {which} DROP files={} at={:?}", paths.len(), position)
+                }
+                tauri::DragDropEvent::Leave => log::info!("probe-dragdrop: {which} leave"),
+                _ => log::info!("probe-dragdrop: {which} other"),
+            }
+        }
+    });
+}
+
 fn create_pointer_overlay(app: &tauri::AppHandle, key: &WindowKey) {
     let label = pointer_overlay_label(key);
     if app.get_webview_window(&label).is_some() {
@@ -2478,6 +2505,7 @@ fn create_pointer_overlay(app: &tauri::AppHandle, key: &WindowKey) {
         .build_petal()
     {
         Ok(overlay) => {
+            probe_drag_drop(&overlay, "pointer");
             // Click-through: never block interaction with the remote content
             // beneath the overlay (wry sets WS_EX_TRANSPARENT | WS_EX_LAYERED).
             if let Err(error) = overlay.set_ignore_cursor_events(true) {
@@ -2560,6 +2588,7 @@ fn create_control_overlay(app: &tauri::AppHandle, key: &WindowKey) {
         .build_petal()
     {
         Ok(overlay) => {
+            probe_drag_drop(&overlay, "control");
             // Cursor-interactive always (resize handles + #678 raise), unlike
             // the click-through pointer overlay above it.
             if let Ok(hwnd) = overlay.hwnd() {

@@ -76,7 +76,7 @@ test('free file transfer (feature 4b) skips only the question, never the checks'
   assert.ok(ask.indexOf('skips_question(') < ask.indexOf('emit("control-consent-requested"'));
   // Approval goes through the sharer's own answer path, which checks again.
   const approve = fileDropRs.slice(fileDropRs.indexOf('fn approve_without_question'), fileDropRs.indexOf('pub fn share_free_file_transfer'));
-  assert.match(approve, /answer_file_drop_inner\(&app, &operation_id, true,/);
+  assert.match(approve, /answer_file_drop_inner\(&app, &consent_id, true,/);
 });
 
 test('files can be copied from a shared desktop, but never clipboard text', () => {

@@ -1297,6 +1297,8 @@ export type ControlConsentRequestedEvent =
       operationId: string;
       /** Shown to the sharer only; never logged. */
       files: { name: string; size: number }[];
+      /** Folder the files will be saved to (the sharer's own machine; never logged). */
+      destination?: string;
     }
   | {
       /** One prompt per offer, at the controller's first local paste of the sharer's files it copied remotely (feature 2). */
@@ -1310,6 +1312,10 @@ export type ControlConsentRequestedEvent =
       /** Shown to the sharer only; never logged. */
       files: { name: string; size: number }[];
     };
+
+/** Payload of `remote-file-drop` (windows_compositor.rs): local paths plus the
+ * drop point normalized to the control overlay (= the remote video), 0..1. */
+export type RemoteFileDropEvent = { paths: string[]; x?: number; y?: number };
 
 /** Mirrors `remote_control::file_drop::FileDropStatus`. Counts and closed
  * reason codes only -- never names or paths. */
@@ -1986,7 +1992,15 @@ export interface CommandArgs {
   [COMMANDS.remoteControlRequestTimedOut]: { windowId: number; ownerIdentity?: string };
   [COMMANDS.remoteClipboardCopy]: { windowId: number; ownerIdentity?: string; grantToken?: string };
   [COMMANDS.remoteClipboardPaste]: { windowId: number; ownerIdentity?: string; grantToken?: string };
-  [COMMANDS.remoteFileDropSend]: { windowId: number; ownerIdentity?: string; grantToken?: string; paths: string[] };
+  [COMMANDS.remoteFileDropSend]: {
+    windowId: number;
+    ownerIdentity?: string;
+    grantToken?: string;
+    paths: string[];
+    /** Drop point normalized to the remote video, 0..1; absent = Downloads/Petal. */
+    x?: number;
+    y?: number;
+  };
   [COMMANDS.remoteControlAnswerFileDrop]: { operationId: string; approve: boolean };
   // #905: date range for the export -- omitted/undefined defaults to the
   // last 2 days server-side; 0 means "all logs, no filtering". See

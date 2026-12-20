@@ -2727,6 +2727,10 @@ pub(crate) struct ControlConsentRequestedPayload {
     /// FileDrop only: names and sizes, shown to the sharer, never logged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<crate::remote_file_transfer::DropFile>>,
+    /// FileDrop only: the folder the files will be saved to, shown to the
+    /// sharer in their own prompt (never logged, never sent to the viewer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
 }
 
 #[cfg(target_os = "windows")]
@@ -2927,6 +2931,7 @@ fn park_consent_request(
         timeout_ms: CONSENT_TIMEOUT.as_millis() as u64,
         operation_id: None,
         files: None,
+        destination: None,
     };
     let _ = app.emit("control-consent-requested", payload);
     let app_for_timer = app.clone();
@@ -5250,6 +5255,7 @@ fn handle_message(
                             timeout_ms: ESCALATION_TIMEOUT.as_millis() as u64,
                             operation_id: None,
                             files: None,
+                            destination: None,
                         };
                         let _ = app.emit("control-consent-requested", payload);
                         let controller_id = message.controller_id.clone();

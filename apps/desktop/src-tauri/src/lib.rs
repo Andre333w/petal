@@ -194,6 +194,8 @@ mod remote_control;
 mod remote_control_core;
 mod remote_control_redundant;
 #[cfg(target_os = "windows")]
+mod windows_drop_target;
+#[cfg(target_os = "windows")]
 mod windows_remote_control;
 #[cfg(target_os = "windows")]
 mod windows_share_overlay;

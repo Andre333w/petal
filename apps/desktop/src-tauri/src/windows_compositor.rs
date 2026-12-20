@@ -2548,16 +2548,51 @@ fn forward_file_drops(overlay: &tauri::WebviewWindow) {
     use tauri::Emitter;
     let target = overlay.label().to_string();
     let app = overlay.app_handle().clone();
+    let watched = overlay.clone();
     let _ = overlay.on_window_event(move |event| {
-        if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+        if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) = event {
             log::info!("file-transfer: {} file(s) dropped on a remote window", paths.len());
+            // The overlay is the remote video rectangle: where on it the drop
+            // happened is where on the remote window it lands.
+            let (x, y) = watched
+                .inner_size()
+                .ok()
+                .and_then(|size| normalize_drop_point(position.x, position.y, size.width, size.height))
+                .unzip();
             let _ = app.emit_to(
                 tauri::EventTarget::webview_window(&target),
                 REMOTE_FILE_DROP_EVENT,
-                paths.clone(),
+                RemoteFileDrop {
+                    paths: paths.clone(),
+                    x,
+                    y,
+                },
             );
         }
     });
+}
+
+/// Payload of [REMOTE_FILE_DROP_EVENT]: the dropped local paths (they stay in
+/// this process) and the drop point normalized to the overlay, 0..1 each.
+#[derive(Clone, serde::Serialize)]
+struct RemoteFileDrop {
+    paths: Vec<std::path::PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    y: Option<f64>,
+}
+
+/// Physical drop position -> 0..1 of the overlay's physical size. Not finite,
+/// or an empty overlay, means no point (the host then uses Downloads).
+fn normalize_drop_point(x: f64, y: f64, width: u32, height: u32) -> Option<(f64, f64)> {
+    if width == 0 || height == 0 || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some((
+        (x / f64::from(width)).clamp(0.0, 1.0),
+        (y / f64::from(height)).clamp(0.0, 1.0),
+    ))
 }
 
 fn create_control_overlay(app: &tauri::AppHandle, key: &WindowKey) {
@@ -3657,6 +3692,17 @@ impl Drop for ComApartment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_drop_point_is_normalized_to_the_overlay() {
+        assert_eq!(normalize_drop_point(0.0, 0.0, 800, 600), Some((0.0, 0.0)));
+        assert_eq!(normalize_drop_point(400.0, 150.0, 800, 600), Some((0.5, 0.25)));
+        // A point on or past the edge clamps; a nonsense one is dropped.
+        assert_eq!(normalize_drop_point(900.0, -5.0, 800, 600), Some((1.0, 0.0)));
+        assert_eq!(normalize_drop_point(f64::NAN, 1.0, 800, 600), None);
+        assert_eq!(normalize_drop_point(1.0, f64::INFINITY, 800, 600), None);
+        assert_eq!(normalize_drop_point(1.0, 1.0, 0, 600), None);
+    }
 
     // ---- #694: decode-loop cancellation ------------------------------------
     //

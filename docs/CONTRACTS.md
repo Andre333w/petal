@@ -1175,7 +1175,11 @@ step and every other attribute set is exact:
   file, ≤ 2 GiB per request, names that are a single plain path component
   (no separators, `..`, `:`, control characters, Windows reserved names or
   trailing dot/space; case-insensitive duplicates refused). Names are never
-  rewritten: an invalid name refuses the whole request.
+  rewritten: an invalid name refuses the whole request. An optional
+  `point: {x, y}` (feature 3; each finite and within 0..=1, else the request
+  is refused with `invalid-drop-point`) is where the files were dropped,
+  normalized to the remote video rectangle. A request without it (an older
+  peer) saves to `Downloads/Petal`.
 - The host checks the active remote-control grant, then asks its user ONCE
   for the whole list (consent prompt kind `fileDrop`, 30 s, timeout denies).
 - `answer` (host → controller, MIME `application/json`, attribute `kind`
@@ -1186,8 +1190,16 @@ step and every other attribute set is exact:
   `kind`, `operationId`, `index`, `grantToken`): one stream per accepted file,
   `total_length` equal to the declared size and delivered exactly. Each index
   is accepted once; the grant is re-checked per stream.
-- The host writes to `Downloads/Petal` through a temporary file and a
-  no-overwrite placement (`name (2).ext` on collision). Names, paths and
+- The host writes to `Downloads/Petal` by default, or (Windows, only when the
+  request has a `point`) to the folder under that point inside what is
+  shared: the Explorer folder of the window or its tab, a sub-folder under the
+  cursor, or the Desktop; a window share never targets another window. The
+  host resolves this BEFORE asking and shows the real destination in its own
+  consent prompt (`destination` in the local `control-consent-requested`
+  event); if the folder is gone after approval the answer is `no-destination`.
+  The folder is never sent to the controller or logged (only its source:
+  `explorer`, `explorer-item`, `desktop`, `downloads`). Files go through a
+  temporary file and a no-overwrite placement (`name (2).ext` on collision). Names, paths and
   contents are never logged or sent in status/telemetry; only counts and
   closed reason codes are.
 
@@ -1223,6 +1235,11 @@ pasted it (the paste target writes it); Petal writes no file for a pull.
 Folders are not offered yet. The text clipboard contract is unchanged.
 
 Browser peers do not implement this extension and ignore the topic.
+
+The local `remote-file-drop` window event (control overlay route) carries
+`{paths, x?, y?}`: the dropped local paths (they never leave this process)
+and the drop point normalized to the overlay. The machine-readable request
+vectors are `remoteFileDropRequest` in `contracts/petal-contracts.json`.
 
 The machine-readable contract entries are `remoteClipboardMessages`,
 `remoteClipboardStreams`, `topics.remoteClipboardText`, and the added

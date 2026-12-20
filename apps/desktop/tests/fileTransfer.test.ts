@@ -59,7 +59,7 @@ test('IPC names match the Rust commands and event', () => {
 });
 
 test('the control overlay sends drops only through the grant-checked command', () => {
-  assert.match(controlRoute, /listen<string\[\]>\(EVENTS\.remoteFileDrop,/);
+  assert.match(controlRoute, /listen<RemoteFileDropEvent>\(EVENTS\.remoteFileDrop,/);
   assert.equal(EVENTS.remoteFileDrop, 'remote-file-drop');
   assert.match(compositorRs, /REMOTE_FILE_DROP_EVENT: &str = "remote-file-drop"/);
   assert.match(compositorRs, /forward_file_drops\(&overlay\);/);
@@ -116,4 +116,26 @@ test('pull (feature 2) never logs names or paths', () => {
       assert.doesNotMatch(line, /\.name|path|file_name|files\[/, line.trim());
     }
   }
+});
+
+test('drop target (feature 3): point travels overlay -> command -> host, destination only to the sharer', () => {
+  // The overlay normalizes the OLE drop position and the route forwards it.
+  assert.match(compositorRs, /DragDropEvent::Drop \{ paths, position \}/);
+  assert.match(compositorRs, /fn normalize_drop_point\(/);
+  assert.match(controlRoute, /event\.payload\.paths, event\.payload\.x, event\.payload\.y/);
+  assert.match(controlRoute, /paths,\s*\/\/[^\n]*\n[^\n]*\n\s*x,\s*y/);
+  // The wire request carries an optional point; the consent shows the folder.
+  assert.match(transferRs, /pub\(crate\) point: Option<DropPoint>,/);
+  assert.match(transferRs, /InvalidDropPoint => "invalid-drop-point"/);
+  assert.match(fileDropRs, /destination: destination_display\(app, &destination\),/);
+  assert.match(consentRoute, /They will be saved to \{dropDestination \?\? 'Downloads\/Petal'\}; nothing is replaced/);
+  // A vanished folder refuses; it never silently falls back to Downloads.
+  assert.match(fileDropRs, /rft::directory_is_usable\(path\)/);
+  assert.match(fileDropRs, /Some\("no-destination"\)/);
+});
+
+test('the drop target module logs nothing and the host logs only the source code', () => {
+  const targetRs = read('../src-tauri/src/windows_drop_target.rs');
+  assert.doesNotMatch(targetRs, /log::|println!|eprintln!|dbg!/);
+  assert.match(fileDropRs, /"file-transfer: drop target for window \{window_id\}: \{\}",\s*destination\.source_code\(\)/);
 });

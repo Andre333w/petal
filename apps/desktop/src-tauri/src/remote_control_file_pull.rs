@@ -41,7 +41,7 @@ use crate::remote_file_lazy::{
 };
 #[cfg(target_os = "windows")]
 use crate::remote_file_lazy::{ControllerOffer, SLOT_QUEUE_CHUNKS};
-use crate::remote_file_transfer::{self as rft, DropFile, DropRequest, IncomingFile};
+use crate::remote_file_transfer::{self as rft, DropDestination, DropFile, DropRequest, IncomingFile};
 
 type SlotTx = tokio::sync::mpsc::Sender<SlotMsg>;
 
@@ -206,6 +206,7 @@ pub(crate) fn host_offer_pull(
     let request = DropRequest {
         operation_id: operation_id.to_string(),
         files,
+        point: None,
     };
     if let Err(error) = rft::validate_drop_request(&request) {
         refuse(error.code());
@@ -389,6 +390,8 @@ fn ask_consent(
             files: files.clone(),
             deadline: now + CONSENT_TIMEOUT,
             kind: PendingKind::Pull,
+            // A pull is saved by the controller's own paste, never on this host.
+            destination: DropDestination::Downloads,
         },
     );
     log::info!(
@@ -404,6 +407,7 @@ fn ask_consent(
         timeout_ms: CONSENT_TIMEOUT.as_millis() as u64,
         operation_id: Some(operation_id.to_string()),
         files: Some(files),
+        destination: None,
     };
     let _ = app.emit("control-consent-requested", payload);
     let app = app.clone();
@@ -906,6 +910,7 @@ mod tests {
                 name: "a.txt".into(),
                 size: 3,
             }],
+            point: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(!json.contains("path"));

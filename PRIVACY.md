@@ -137,7 +137,8 @@ contact any of these.
   location; `unknown` for a self-hosted server). Durations are sent as
   coarse buckets. Room
   names, identities, display names, window titles, device names, key codes,
-  clipboard contents, names/paths/contents of dropped files, pointer
+  clipboard contents, names/paths/contents of dropped files, drop
+  positions and target folders, pointer
   coordinates and tokens are never sent.
 - **Anonymous id:** each install picks a random 128-bit id, stored locally
   (`analytics-id` in the app's data folder on desktop, `petal-analytics-id` in

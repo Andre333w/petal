@@ -33,7 +33,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 use crate::remote_file_transfer::{
-    self as rft, DropFile, DropRequest, FileTransferError, IncomingFile,
+    self as rft, DropDestination, DropFile, DropPoint, DropRequest, FileTransferError,
+    IncomingFile,
 };
 
 const KIND_REQUEST: &str = "request";
@@ -101,6 +102,9 @@ pub(super) struct PendingDrop {
     pub(super) files: Vec<DropFile>,
     pub(super) deadline: Instant,
     pub(super) kind: PendingKind,
+    /// Where an approved drop is saved. Chosen BEFORE the sharer is asked, so
+    /// the prompt shows the real place; never sent to the viewer.
+    pub(super) destination: DropDestination,
 }
 
 #[derive(Debug)]
@@ -518,6 +522,12 @@ fn host_on_request(
         refuse("not-authorized");
         return;
     }
+    // The folder under the viewer's drop point, if any. Logged by source only.
+    let destination = resolve_destination(state, window_id, request.point);
+    log::info!(
+        "file-transfer: drop target for window {window_id}: {}",
+        destination.source_code()
+    );
     let now = Instant::now();
     {
         let mut map = pending().lock_unpoisoned();
@@ -541,6 +551,7 @@ fn host_on_request(
                 files: request.files.clone(),
                 deadline: now + CONSENT_TIMEOUT,
                 kind: PendingKind::Drop,
+                destination: destination.clone(),
             },
         );
     }
@@ -557,6 +568,7 @@ fn host_on_request(
         timeout_ms: CONSENT_TIMEOUT.as_millis() as u64,
         operation_id: Some(operation_id.clone()),
         files: Some(request.files),
+        destination: destination_display(app, &destination),
     };
     let _ = app.emit("control-consent-requested", payload);
     let app = app.clone();
@@ -619,6 +631,47 @@ pub(super) async fn send_answer_for(
         .await
         .map(|_| ())
         .map_err(|error| format!("publish file-drop answer: {error}"))
+}
+
+/// Where the viewer's drop point lands on this host (Windows: the Explorer
+/// folder or Desktop under it); everywhere else, and without a point, the
+/// Downloads/Petal default.
+#[cfg(target_os = "windows")]
+fn resolve_destination(
+    state: &SessionState,
+    window_id: u32,
+    point: Option<DropPoint>,
+) -> DropDestination {
+    match point {
+        Some(point) => crate::windows_drop_target::resolve_drop_destination(
+            window_id,
+            point,
+            state.active_share_frame(window_id),
+        ),
+        None => DropDestination::Downloads,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_destination(
+    _state: &SessionState,
+    _window_id: u32,
+    _point: Option<DropPoint>,
+) -> DropDestination {
+    DropDestination::Downloads
+}
+
+/// Text for the sharer's own consent prompt (local UI only, never logged or
+/// sent to the viewer).
+fn destination_display(app: &AppHandle, destination: &DropDestination) -> Option<String> {
+    match destination {
+        DropDestination::Folder { path, .. } => Some(path.display().to_string()),
+        DropDestination::Downloads => app
+            .path()
+            .download_dir()
+            .ok()
+            .map(|dir| dir.join("Petal").display().to_string()),
+    }
 }
 
 fn downloads_petal_dir(app: &AppHandle) -> Option<PathBuf> {
@@ -690,7 +743,15 @@ pub(super) async fn answer_file_drop_inner(
         emit_status(app, status("failed", Some("not-authorized")));
         return false;
     }
-    let Some(dest_dir) = downloads_petal_dir(app) else {
+    // The folder the sharer was shown. If it vanished meanwhile, refuse: a
+    // silent switch to Downloads would contradict what they approved.
+    let dest_dir = match &request.destination {
+        DropDestination::Downloads => downloads_petal_dir(app),
+        DropDestination::Folder { path, .. } => {
+            rft::directory_is_usable(path).then(|| path.clone())
+        }
+    };
+    let Some(dest_dir) = dest_dir else {
         let _ = send_answer(
             app,
             &request.sender,
@@ -938,6 +999,8 @@ pub async fn remote_file_drop_send(
     owner_identity: Option<String>,
     grant_token: Option<String>,
     paths: Vec<String>,
+    x: Option<f64>,
+    y: Option<f64>,
 ) -> Result<String, String> {
     let (connection, _controller_id, target) =
         viewer_channel(&app, window_id, owner_identity.as_deref())?;
@@ -968,9 +1031,17 @@ pub async fn remote_file_drop_send(
         local.push(path);
     }
     let operation_id = new_operation_id()?;
+    let point = match (x, y) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some(DropPoint {
+            x: x.clamp(0.0, 1.0),
+            y: y.clamp(0.0, 1.0),
+        }),
+        _ => None,
+    };
     let request = DropRequest {
         operation_id: operation_id.clone(),
         files,
+        point,
     };
     rft::validate_drop_request(&request).map_err(|error| error.code().to_string())?;
     let body = serde_json::to_vec(&request).map_err(|error| error.to_string())?;

@@ -48,6 +48,8 @@
     current?.kind === 'fileDrop' || current?.kind === 'filePull' ? current : null
   );
   const isPull = $derived(current?.kind === 'filePull');
+  // Where an approved drop will be saved (this machine only; may be a long path).
+  const dropDestination = $derived(current?.kind === 'fileDrop' ? (current.destination ?? null) : null);
   const fileDropTotal = $derived(fileDrop ? fileDrop.files.reduce((sum, f) => sum + f.size, 0) : 0);
   const secondsLeft = $derived(
     current ? Math.max(0, Math.ceil((current.expiresAt - now) / 1000)) : 0
@@ -274,7 +276,7 @@
           {#if fileDrop && isPull}
             They copied these files in your shared window and pasted them on their computer; Allow sends them a copy. Denies automatically in {secondsLeft}s.
           {:else if fileDrop}
-            They will be saved to Downloads/Petal; nothing is replaced. Denies automatically in {secondsLeft}s.
+            They will be saved to {dropDestination ?? 'Downloads/Petal'}; nothing is replaced. Denies automatically in {secondsLeft}s.
           {:else if isEscalation}
             They already have cursor-preserving control. Full control lets them move your pointer while controlling this window. Denies automatically in {secondsLeft}s.
           {:else}

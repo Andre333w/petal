@@ -37,7 +37,8 @@
     RemoteControlModifiers,
     RemoteWindowDebugStats,
     RemoteControlStatus,
-    RemoteFileTransferStatus
+    RemoteFileTransferStatus,
+    RemoteFileDropEvent
   } from '#lib/ipc.js';
   import { session } from '#lib/stores/session.svelte.js';
   import {
@@ -141,7 +142,7 @@
   }
   // Files dropped on this overlay go to the sharer, after their one consent.
   // Paths stay in this process; only names and sizes reach the host.
-  async function onFilesDropped(paths: string[]) {
+  async function onFilesDropped(paths: string[], x?: number, y?: number) {
     const blocked = fileDropBlockedMessage(active, grantToken, paths);
     if (blocked) {
       showFileDrop(blocked);
@@ -153,7 +154,11 @@
         windowId,
         ownerIdentity,
         grantToken: grantToken ?? undefined,
-        paths
+        paths,
+        // Where on the remote window the files were dropped; the host maps it
+        // to a folder inside what it shares (or ignores it: Downloads/Petal).
+        x,
+        y
       });
     } catch {
       showFileDrop('Only plain files can be dropped (no folders).');
@@ -1000,8 +1005,8 @@
     // The native overlay forwards OLE file drops (windows_compositor.rs
     // `forward_file_drops`): WebView2's own drag-drop events do not reach
     // this route while control is active.
-    listen<string[]>(EVENTS.remoteFileDrop, (event) => {
-      void onFilesDropped(event.payload);
+    listen<RemoteFileDropEvent>(EVENTS.remoteFileDrop, (event) => {
+      void onFilesDropped(event.payload.paths, event.payload.x, event.payload.y);
     })
       .then((unlisten) => {
         unlistenFileDrop = unlisten;

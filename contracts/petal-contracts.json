@@ -1888,6 +1888,76 @@
       "rejectOversize"
     ]
   },
+  "remoteFileDropRequest": {
+    "topic": "petal.remote-control.file-transfer",
+    "kind": "request",
+    "fields": [
+      "files",
+      "operationId",
+      "point"
+    ],
+    "optionalFields": [
+      "point"
+    ],
+    "pointFields": [
+      "x",
+      "y"
+    ],
+    "pointRange": {
+      "min": 0,
+      "max": 1
+    },
+    "absentPointDestination": "downloads",
+    "vectors": [
+      {
+        "name": "without-point",
+        "valid": true,
+        "body": {
+          "operationId": "0123456789abcdef0123456789abcdef",
+          "files": [
+            {
+              "name": "report.txt",
+              "size": 12
+            }
+          ]
+        }
+      },
+      {
+        "name": "with-point",
+        "valid": true,
+        "body": {
+          "operationId": "0123456789abcdef0123456789abcdef",
+          "files": [
+            {
+              "name": "report.txt",
+              "size": 12
+            }
+          ],
+          "point": {
+            "x": 0.25,
+            "y": 0.75
+          }
+        }
+      },
+      {
+        "name": "point-outside-the-video",
+        "valid": false,
+        "body": {
+          "operationId": "0123456789abcdef0123456789abcdef",
+          "files": [
+            {
+              "name": "report.txt",
+              "size": 12
+            }
+          ],
+          "point": {
+            "x": 1.5,
+            "y": 0.5
+          }
+        }
+      }
+    ]
+  },
   "remoteControlPacketPolicy": [
     {
       "packet": "request",

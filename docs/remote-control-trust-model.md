@@ -205,9 +205,13 @@ enabled*.
   (`remote_file_transfer.rs`: single plain component, no separators, `..`,
   `:`/ADS, control characters, reserved device names; never rewritten) and
   every stream delivers exactly its declared size within the count/size caps.
-  The host writes into `Downloads/Petal` through a temporary file and a
-  no-overwrite link, so a drop can neither leave that folder nor replace an
-  existing file, and it never opens or runs what it received. Revoking the
+  The host writes through a temporary file and a no-overwrite link, so a drop
+  can never replace an existing file. By default that is `Downloads/Petal`;
+  on Windows the controller's drop point may instead pick the Explorer folder
+  (or Desktop) under it, but only inside what is shared (a window share never
+  reaches another window), resolved by the host before asking and shown in the
+  consent prompt; if it disappears before Allow the drop is refused, never
+  redirected. The folder itself is never sent back or logged, and it never opens or runs what it received. Revoking the
   grant or leaving the room forgets pending and accepted batches. Names, paths
   and contents are not logged or sent in status/telemetry (counts and closed
   reason codes only); the LiveKit SFU can still read the transport.

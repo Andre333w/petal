@@ -48,6 +48,7 @@ pub(crate) enum FileTransferError {
     UnknownFile,
     SizeMismatch,
     NoFreeName,
+    InvalidDropPoint,
 }
 
 impl FileTransferError {
@@ -69,6 +70,7 @@ impl FileTransferError {
             Self::UnknownFile => "unknown-file",
             Self::SizeMismatch => "size-mismatch",
             Self::NoFreeName => "no-free-name",
+            Self::InvalidDropPoint => "invalid-drop-point",
         }
     }
 }
@@ -80,12 +82,30 @@ pub(crate) struct DropFile {
     pub(crate) size: u64,
 }
 
+/// Where on the shared window (or screen) the files were dropped, normalized
+/// to the remote video rectangle: (0,0) top-left, (1,1) bottom-right. It only
+/// ever picks a folder inside what is already shared; it is never logged.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DropPoint {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+}
+
+impl DropPoint {
+    pub(crate) fn is_valid(&self) -> bool {
+        (0.0..=1.0).contains(&self.x) && (0.0..=1.0).contains(&self.y)
+    }
+}
+
 /// The batch the host is asked about once.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DropRequest {
     pub(crate) operation_id: String,
     pub(crate) files: Vec<DropFile>,
+    /// Absent from older peers (and from pulls): the files go to Downloads/Petal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) point: Option<DropPoint>,
 }
 
 pub(crate) fn operation_id_is_valid(value: &str) -> bool {
@@ -143,6 +163,9 @@ pub(crate) fn validate_drop_request(request: &DropRequest) -> Result<u64, FileTr
     if !operation_id_is_valid(&request.operation_id) {
         return Err(FileTransferError::InvalidOperationId);
     }
+    if request.point.is_some_and(|point| !point.is_valid()) {
+        return Err(FileTransferError::InvalidDropPoint);
+    }
     if request.files.is_empty() {
         return Err(FileTransferError::NoFiles);
     }
@@ -197,6 +220,137 @@ pub(crate) fn unique_destination(
     Err(FileTransferError::NoFreeName)
 }
 
+// ------------------------------------------------------------ drop destination
+//
+// Feature 3: a file dropped on an Explorer folder or window lands there. The
+// host resolves the folder under the viewer's drop point (Windows only, see
+// windows_drop_target.rs); everything that can be decided without Win32 is
+// here. A destination is a LOCAL decision shown to the sharer in the consent
+// prompt; it is never sent to the viewer and never logged (only its source).
+
+/// Where an approved batch is saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DropDestination {
+    /// Downloads/Petal (the default, and every fallback).
+    Downloads,
+    Folder {
+        path: PathBuf,
+        source: DestinationSource,
+    },
+}
+
+/// Closed set of reasons a folder was chosen: the only thing that is logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DestinationSource {
+    Explorer,
+    ExplorerItem,
+    Desktop,
+}
+
+impl DropDestination {
+    pub(crate) fn source_code(&self) -> &'static str {
+        match self {
+            Self::Downloads => "downloads",
+            Self::Folder { source, .. } => match source {
+                DestinationSource::Explorer => "explorer",
+                DestinationSource::ExplorerItem => "explorer-item",
+                DestinationSource::Desktop => "desktop",
+            },
+        }
+    }
+}
+
+/// What kind of top-level window sits under the drop point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootKind {
+    Explorer,
+    Desktop,
+    Other,
+}
+
+pub(crate) fn classify_root_class(class_name: &str) -> RootKind {
+    match class_name {
+        "CabinetWClass" => RootKind::Explorer,
+        "Progman" | "WorkerW" => RootKind::Desktop,
+        _ => RootKind::Other,
+    }
+}
+
+/// A window share may only ever reveal/target the shared window itself; a
+/// screen or region share covers whatever is under the point.
+pub(crate) fn root_is_permitted(window_share: bool, root_is_shared_window: bool) -> bool {
+    !window_share || root_is_shared_window
+}
+
+/// The folder an item under the cursor stands for: `current` joined with the
+/// item name, only when the name is one plain component and it is a directory.
+pub(crate) fn item_folder(
+    current: &Path,
+    item_name: Option<&str>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let name = validate_remote_file_name(item_name?).ok()?;
+    let candidate = current.join(name);
+    is_dir(&candidate).then_some(candidate)
+}
+
+/// Pure choice of the destination. `explorer_folder` is the folder the active
+/// Explorer tab shows (None for virtual folders), `desktop_folder` the user's
+/// Desktop, `item_name` the list item under the cursor in that same process.
+pub(crate) fn choose_destination(
+    root: RootKind,
+    permitted: bool,
+    explorer_folder: Option<PathBuf>,
+    item_name: Option<&str>,
+    desktop_folder: Option<PathBuf>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> DropDestination {
+    if !permitted {
+        return DropDestination::Downloads;
+    }
+    match root {
+        RootKind::Explorer => match explorer_folder.filter(|p| is_dir(p)) {
+            Some(current) => match item_folder(&current, item_name, &is_dir) {
+                Some(path) => DropDestination::Folder {
+                    path,
+                    source: DestinationSource::ExplorerItem,
+                },
+                None => DropDestination::Folder {
+                    path: current,
+                    source: DestinationSource::Explorer,
+                },
+            },
+            None => DropDestination::Downloads,
+        },
+        RootKind::Desktop => match desktop_folder.filter(|p| is_dir(p)) {
+            Some(path) => DropDestination::Folder {
+                path,
+                source: DestinationSource::Desktop,
+            },
+            None => DropDestination::Downloads,
+        },
+        RootKind::Other => DropDestination::Downloads,
+    }
+}
+
+/// The folder still exists, is a directory, and can be resolved. Checked when
+/// the destination is chosen and again after the sharer approves.
+pub(crate) fn directory_is_usable(path: &Path) -> bool {
+    path.is_dir() && std::fs::canonicalize(path).is_ok()
+}
+
+/// Map a normalized drop point to a screen pixel inside `frame`
+/// (x, y, width, height), exactly like the replay of a pointer event.
+pub(crate) fn map_drop_point(frame: (i32, i32, i32, i32), point: DropPoint) -> Option<(i32, i32)> {
+    let (fx, fy, width, height) = frame;
+    if width <= 0 || height <= 0 || !point.is_valid() {
+        return None;
+    }
+    let px = fx as i64 + (point.x * (width - 1) as f64).round() as i64;
+    let py = fy as i64 + (point.y * (height - 1) as f64).round() as i64;
+    Some((i32::try_from(px).ok()?, i32::try_from(py).ok()?))
+}
+
 /// Byte accounting for one incoming file stream: the stream must deliver
 /// exactly the size the request declared (the chunk channel is unbounded, so
 /// overflow is cut off at the first excess chunk, not at the end).
@@ -248,6 +402,7 @@ mod tests {
                     size: *s,
                 })
                 .collect(),
+            point: None,
         }
     }
 
@@ -392,5 +547,160 @@ mod tests {
             FileTransferError::NameHasSeparator.code(),
             "name-has-separator"
         );
+    }
+
+    fn pt(x: f64, y: f64) -> DropPoint {
+        DropPoint { x, y }
+    }
+
+    #[test]
+    fn drop_point_is_optional_validated_and_camel_case() {
+        // Old peers send no point: still parses, no point.
+        let old = format!(r#"{{"operationId":"{OP}","files":[{{"name":"a.txt","size":3}}]}}"#);
+        assert_eq!(serde_json::from_str::<DropRequest>(&old).unwrap().point, None);
+        let mut r = req(&[("a.txt", 3)]);
+        r.point = Some(pt(0.25, 1.0));
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.ends_with(r#""point":{"x":0.25,"y":1.0}}"#), "{json}");
+        assert_eq!(serde_json::from_str::<DropRequest>(&json).unwrap(), r);
+        assert_eq!(validate_drop_request(&r), Ok(3));
+        for (x, y) in [
+            (-0.01, 0.5),
+            (0.5, 1.01),
+            (f64::NAN, 0.5),
+            (0.5, f64::INFINITY),
+        ] {
+            r.point = Some(pt(x, y));
+            assert_eq!(
+                validate_drop_request(&r),
+                Err(FileTransferError::InvalidDropPoint),
+                "{x} {y}"
+            );
+        }
+        assert_eq!(FileTransferError::InvalidDropPoint.code(), "invalid-drop-point");
+    }
+
+    #[test]
+    fn drop_point_maps_like_a_pointer_event() {
+        let frame = (100, -50, 801, 601);
+        assert_eq!(map_drop_point(frame, pt(0.0, 0.0)), Some((100, -50)));
+        assert_eq!(map_drop_point(frame, pt(1.0, 1.0)), Some((900, 550)));
+        assert_eq!(map_drop_point(frame, pt(0.5, 0.5)), Some((500, 250)));
+        assert_eq!(map_drop_point((0, 0, 0, 10), pt(0.5, 0.5)), None);
+        assert_eq!(map_drop_point(frame, pt(2.0, 0.5)), None);
+    }
+
+    #[test]
+    fn root_classes_and_share_scope() {
+        assert_eq!(classify_root_class("CabinetWClass"), RootKind::Explorer);
+        assert_eq!(classify_root_class("Progman"), RootKind::Desktop);
+        assert_eq!(classify_root_class("WorkerW"), RootKind::Desktop);
+        assert_eq!(classify_root_class("Notepad"), RootKind::Other);
+        assert_eq!(classify_root_class("cabinetwclass"), RootKind::Other);
+        // A window share never reaches another window; a screen share does.
+        assert!(!root_is_permitted(true, false));
+        assert!(root_is_permitted(true, true));
+        assert!(root_is_permitted(false, false));
+    }
+
+    #[test]
+    fn destination_choice_follows_explorer_item_desktop_then_downloads() {
+        let current = PathBuf::from("C:\\Users\\x\\Projects");
+        let desktop = PathBuf::from("C:\\Users\\x\\Desktop");
+        let dirs = [current.clone(), desktop.clone(), current.join("Photos")];
+        let is_dir = |p: &Path| dirs.iter().any(|d| d == p);
+        let choose = |root, permitted, folder: Option<&PathBuf>, item: Option<&str>| {
+            choose_destination(
+                root,
+                permitted,
+                folder.cloned(),
+                item,
+                Some(desktop.clone()),
+                is_dir,
+            )
+        };
+        // The Explorer folder itself.
+        let d = choose(RootKind::Explorer, true, Some(&current), None);
+        assert_eq!(
+            d,
+            DropDestination::Folder {
+                path: current.clone(),
+                source: DestinationSource::Explorer
+            }
+        );
+        assert_eq!(d.source_code(), "explorer");
+        // A sub-folder under the cursor.
+        let d = choose(RootKind::Explorer, true, Some(&current), Some("Photos"));
+        assert_eq!(
+            d,
+            DropDestination::Folder {
+                path: current.join("Photos"),
+                source: DestinationSource::ExplorerItem
+            }
+        );
+        assert_eq!(d.source_code(), "explorer-item");
+        // A plain file under the cursor, a missing folder, traversal: current folder.
+        for item in ["notes.txt", "Missing", "..", "..\\Desktop", "a/b", ""] {
+            assert_eq!(
+                choose(RootKind::Explorer, true, Some(&current), Some(item)).source_code(),
+                "explorer",
+                "{item:?}"
+            );
+        }
+        // Virtual folder (no path) or vanished folder: Downloads.
+        assert_eq!(choose(RootKind::Explorer, true, None, None), DropDestination::Downloads);
+        let gone = PathBuf::from("C:\\gone");
+        assert_eq!(
+            choose(RootKind::Explorer, true, Some(&gone), None),
+            DropDestination::Downloads
+        );
+        // Desktop.
+        assert_eq!(choose(RootKind::Desktop, true, None, None).source_code(), "desktop");
+        // Not permitted (window share, other window) or any other window: Downloads.
+        assert_eq!(
+            choose(RootKind::Explorer, false, Some(&current), None),
+            DropDestination::Downloads
+        );
+        assert_eq!(
+            choose(RootKind::Desktop, false, None, None),
+            DropDestination::Downloads
+        );
+        assert_eq!(choose(RootKind::Other, true, None, None), DropDestination::Downloads);
+        assert_eq!(DropDestination::Downloads.source_code(), "downloads");
+    }
+
+    #[test]
+    fn usable_directory_must_exist_and_be_a_directory() {
+        let dir = std::env::temp_dir().join(format!("petal-drop-dest-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(directory_is_usable(&dir));
+        assert!(!directory_is_usable(&file));
+        assert!(!directory_is_usable(&dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contract_fixture_vectors_match_the_request_rules() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../contracts/petal-contracts.json")).unwrap();
+        let contract = &fixture["remoteFileDropRequest"];
+        assert_eq!(contract["topic"], REMOTE_FILE_TRANSFER_TOPIC);
+        assert_eq!(contract["optionalFields"], serde_json::json!(["point"]));
+        let vectors = contract["vectors"].as_array().unwrap();
+        assert_eq!(vectors.len(), 3);
+        for vector in vectors {
+            let request: DropRequest = serde_json::from_value(vector["body"].clone()).unwrap();
+            assert_eq!(
+                validate_drop_request(&request).is_ok(),
+                vector["valid"].as_bool().unwrap(),
+                "{}",
+                vector["name"]
+            );
+            // The wire form is exactly the fixture body (no extra fields).
+            assert_eq!(serde_json::to_value(&request).unwrap(), vector["body"]);
+        }
     }
 }

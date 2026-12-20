@@ -1191,18 +1191,36 @@ step and every other attribute set is exact:
   contents are never logged or sent in status/telemetry; only counts and
   closed reason codes are.
 
-Pull (feature 2, Windows hosts): a native Copy request whose host clipboard
-ends up holding a plain file list (CF_HDROP) is no longer only refused. The
-host asks its user once for the listed files (consent prompt kind
-`filePull`, 30 s, timeout denies) and on approval sends `offer` (host →
-controller, MIME `application/json`, attributes `kind`, `windowId`,
-`grantToken`; body as `request`, with the Copy's `operationId`). The
-controller accepts only an offer matching its own Copy from the last 60 s
-(operation id, host, window, grant token), replies with `answer`, and the
-host then sends one `file` stream per file to the controller, which saves
-them under the same rules in its own `Downloads/Petal`. Folders are not
-offered yet. A refused or timed-out pull is reported to the controller as an
-`answer` with `accepted: false`; the text clipboard contract is unchanged.
+Pull (feature 2, Windows hosts) is a lazy clipboard like RDP's. A native Copy
+request whose host clipboard ends up holding a plain file list (CF_HDROP) is no
+longer only refused, but it also moves nothing and asks nobody:
+
+1. `offer` (host → controller, MIME `application/json`, attributes `kind`,
+   `windowId`, `grantToken`; body as `request`: the Copy's `operationId`,
+   names and sizes). The host keeps the local paths (10 min TTL, one offer per
+   controller, a newer Copy replaces it) and no consent prompt is shown.
+2. The controller accepts an offer only if it matches its own Copy from the
+   last 60 s (operation id, host, window, grant token) and its local clipboard
+   has not changed since that Copy. On Windows it publishes the manifest as a
+   delay-rendered file list on its system clipboard (file group descriptor +
+   one stream per file); other platforms ignore the offer and send `revoke`.
+3. `fetch` (controller → host, JSON, attributes `kind`, `windowId`,
+   `grantToken`; body `{operationId, index}`) is sent when a local paste
+   reads file `index`. At the FIRST fetch of an offer the host asks its user
+   once for the whole list (consent prompt kind `filePull`, 30 s, timeout
+   denies); on approval it sends that file as a `file` stream (same attributes
+   and exact-size rule as a drop; the controller accepts only a stream a
+   waiting read asked for, whose declared length equals the manifest size).
+   Later fetches of the same offer need no new question. A refusal is an
+   `answer` with `accepted: false`, a closed `reason` and, when it concerns
+   one file, its `index`.
+4. `revoke` (controller → host, JSON, same attributes; body `{operationId}`)
+   is sent when the controller's clipboard no longer holds the offer.
+
+Pasting inside the controlled window stays a plain local copy on the host; the
+protocol is not involved. A paste on the controller lands wherever the user
+pasted it (the paste target writes it); Petal writes no file for a pull.
+Folders are not offered yet. The text clipboard contract is unchanged.
 
 Browser peers do not implement this extension and ignore the topic.
 
@@ -1226,7 +1244,7 @@ Transport policy is authoritative in the contract fixture:
 | `fileDropRequest`, `fileDropStream` | reliable | host | active remote-control grant |
 | `fileDropAnswer` | reliable | controller | authenticated host |
 | `filePullOffer`, `filePullStream` | reliable | controller | authenticated host |
-| `filePullAnswer` | reliable | host | active remote-control grant |
+| `filePullFetch`, `filePullRevoke` | reliable | host | active remote-control grant |
 | `inputBundle` (redundant input, below) | lossy | host | authenticated controller |
 
 The exact machine-readable matrix is

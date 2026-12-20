@@ -12,15 +12,13 @@
 //! 3. viewer -> host `file`: one stream per accepted file (`operationId`,
 //!    `index`, `grantToken`), exactly the declared size.
 //!
-//! Pulling files (feature 2) runs the same machinery the other way: the
-//! controller's native Copy (Ctrl+C) in a controlled window leaves a file
-//! list on the host clipboard; instead of refusing it, the host asks its user
-//! once for the whole list ([ControlConsentPromptKind::FilePull]) and on
-//! approval sends an `offer` (host -> controller, JSON [DropRequest]). The
-//! controller accepts only an offer that matches its own recent Copy
-//! (operation id, host, window, grant token), answers with `answer`, and
-//! then the host streams the files exactly as in step 3, saved to the
-//! controller's Downloads/Petal.
+//! Pulling files (feature 2) is a lazy clipboard like RDP's and lives in
+//! [super::file_pull]; it shares this topic and its helpers. After a
+//! controller's remote Copy of files the host sends only a manifest
+//! (`offer`); the controller's local paste sends `fetch` per file, the host
+//! asks its user once per offer at the first `fetch` and then streams that
+//! file as a `file` stream. `revoke` drops an offer the controller no longer
+//! holds.
 //!
 //! Every host step re-checks that the sender still holds the control grant
 //! for the shared window. Files land in the host's Downloads/Petal through a
@@ -41,20 +39,19 @@ use crate::remote_file_transfer::{
 const KIND_REQUEST: &str = "request";
 const KIND_ANSWER: &str = "answer";
 const KIND_FILE: &str = "file";
-const KIND_OFFER: &str = "offer";
-/// How long a controller's Copy may wait for the host's file offer (the host
-/// side includes the 30 s consent prompt).
-const EXPECTED_PULL_TTL: Duration = Duration::from_secs(60);
-const JSON_MIME: &str = "application/json";
-const FILE_MIME: &str = "application/octet-stream";
+pub(super) const KIND_OFFER: &str = "offer";
+pub(super) const KIND_FETCH: &str = "fetch";
+pub(super) const KIND_REVOKE: &str = "revoke";
+pub(super) const JSON_MIME: &str = "application/json";
+pub(super) const FILE_MIME: &str = "application/octet-stream";
 /// Ceiling for the JSON request/answer bodies (100 names of <= 255 bytes fit).
-const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
+pub(super) const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
 /// How long an approved batch may take to arrive before the host forgets it.
 const ACCEPTED_TTL: Duration = Duration::from_secs(15 * 60);
 /// How long the viewer keeps a request it has not heard back about.
 const OUTGOING_TTL: Duration = Duration::from_secs(60);
 /// One stream may stall this long between chunks before the host gives up.
-const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Files share the reliable channel with clicks and keys: send in small
 /// chunks with a short pause so input is never stuck behind a large file.
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -68,6 +65,9 @@ pub(crate) struct DropAnswer {
     pub(crate) accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reason: Option<String>,
+    /// Pull only: the refusal concerns this file of the offer, not all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) index: Option<usize>,
 }
 
 /// Status for the local UI on either side. Counts and reason codes only.
@@ -85,33 +85,22 @@ pub(crate) struct FileDropStatus {
 }
 
 #[derive(Debug)]
-enum PendingKind {
+pub(super) enum PendingKind {
     /// The controller wants to put these files on this host.
     Drop,
-    /// The controller copied these local files; they would leave this host.
-    Pull {
-        paths: Vec<PathBuf>,
-        sizes: Vec<u64>,
-    },
+    /// A controller pasted the files of its remote Copy; the offer lives in
+    /// [super::file_pull] (the host asks once per offer).
+    Pull,
 }
 
 #[derive(Debug)]
-struct PendingDrop {
-    sender: String,
-    window_id: u32,
-    grant_token: String,
-    files: Vec<DropFile>,
-    deadline: Instant,
-    kind: PendingKind,
-}
-
-/// A controller-side Copy that may turn into a file offer from the host.
-#[derive(Debug)]
-struct ExpectedPull {
-    owner: String,
-    window_id: u32,
-    grant_token: String,
-    deadline: Instant,
+pub(super) struct PendingDrop {
+    pub(super) sender: String,
+    pub(super) window_id: u32,
+    pub(super) grant_token: String,
+    pub(super) files: Vec<DropFile>,
+    pub(super) deadline: Instant,
+    pub(super) kind: PendingKind,
 }
 
 #[derive(Debug)]
@@ -125,8 +114,6 @@ struct AcceptedDrop {
     saved: usize,
     dest_dir: PathBuf,
     expires: Instant,
-    /// true on the controller receiving a pull from the host.
-    from_host: bool,
 }
 
 #[derive(Debug)]
@@ -141,7 +128,7 @@ struct OutgoingDrop {
     created: Instant,
 }
 
-fn pending() -> &'static Mutex<HashMap<String, PendingDrop>> {
+pub(super) fn pending() -> &'static Mutex<HashMap<String, PendingDrop>> {
     static M: OnceLock<Mutex<HashMap<String, PendingDrop>>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -153,50 +140,12 @@ fn outgoing() -> &'static Mutex<HashMap<String, OutgoingDrop>> {
     static M: OnceLock<Mutex<HashMap<String, OutgoingDrop>>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
-fn expected_pulls() -> &'static Mutex<HashMap<String, ExpectedPull>> {
-    static M: OnceLock<Mutex<HashMap<String, ExpectedPull>>> = OnceLock::new();
-    M.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Controller side: a Copy was just sent; a file offer for it is welcome.
-pub(crate) fn expect_pull(operation_id: &str, owner: &str, window_id: u32, grant_token: &str) {
-    let now = Instant::now();
-    let mut map = expected_pulls().lock_unpoisoned();
-    map.retain(|_, e| e.deadline > now);
-    map.insert(
-        operation_id.to_string(),
-        ExpectedPull {
-            owner: owner.to_string(),
-            window_id,
-            grant_token: grant_token.to_string(),
-            deadline: now + EXPECTED_PULL_TTL,
-        },
-    );
-}
-
-fn take_expected_pull(operation_id: &str, owner: &str, window_id: u32, grant_token: &str) -> bool {
-    let now = Instant::now();
-    let mut map = expected_pulls().lock_unpoisoned();
-    match map.get(operation_id) {
-        Some(e)
-            if e.deadline > now
-                && e.owner == owner
-                && e.window_id == window_id
-                && e.grant_token == grant_token =>
-        {
-            map.remove(operation_id);
-            true
-        }
-        _ => false,
-    }
-}
-
 /// Room left / all grants dropped: forget every batch on both sides.
 pub(crate) fn clear_all() {
     pending().lock_unpoisoned().clear();
     accepted().lock_unpoisoned().clear();
     outgoing().lock_unpoisoned().clear();
-    expected_pulls().lock_unpoisoned().clear();
+    super::file_pull::clear_all();
 }
 
 /// A controller lost its grant or left: its batches die with it.
@@ -210,6 +159,7 @@ pub(crate) fn clear_for_sender(controller_id: &str) {
     outgoing()
         .lock_unpoisoned()
         .retain(|_, o| o.target != controller_id);
+    super::file_pull::clear_for_controller(controller_id);
 }
 
 fn new_operation_id() -> Result<String, String> {
@@ -229,6 +179,16 @@ pub(crate) enum StreamMeta {
         declared: usize,
     },
     Offer {
+        window_id: u32,
+        grant_token: String,
+        declared: usize,
+    },
+    Fetch {
+        window_id: u32,
+        grant_token: String,
+        declared: usize,
+    },
+    Revoke {
         window_id: u32,
         grant_token: String,
         declared: usize,
@@ -267,7 +227,7 @@ pub(crate) fn stream_meta(info: &livekit::ByteStreamInfo) -> Option<StreamMeta> 
                 declared,
             })
         }
-        KIND_OFFER => {
+        KIND_OFFER | KIND_FETCH | KIND_REVOKE => {
             if info.mime_type != JSON_MIME || attrs.len() != 3 {
                 return None;
             }
@@ -279,10 +239,23 @@ pub(crate) fn stream_meta(info: &livekit::ByteStreamInfo) -> Option<StreamMeta> 
             if grant_token.is_empty() {
                 return None;
             }
-            Some(StreamMeta::Offer {
-                window_id: attrs.get("windowId")?.parse().ok()?,
-                grant_token,
-                declared,
+            let window_id = attrs.get("windowId")?.parse().ok()?;
+            Some(match attrs.get("kind")?.as_str() {
+                KIND_OFFER => StreamMeta::Offer {
+                    window_id,
+                    grant_token,
+                    declared,
+                },
+                KIND_FETCH => StreamMeta::Fetch {
+                    window_id,
+                    grant_token,
+                    declared,
+                },
+                _ => StreamMeta::Revoke {
+                    window_id,
+                    grant_token,
+                    declared,
+                },
             })
         }
         KIND_ANSWER => {
@@ -392,7 +365,41 @@ pub(crate) fn on_stream_opened(
                     return;
                 };
                 if generation.is_current() {
-                    viewer_on_offer(&app, &sender_identity, window_id, grant_token, &body).await;
+                    super::file_pull::viewer_on_offer(
+                        &app,
+                        &sender_identity,
+                        window_id,
+                        grant_token,
+                        &body,
+                    )
+                    .await;
+                }
+            }
+            StreamMeta::Fetch {
+                window_id,
+                grant_token,
+                declared,
+            } => {
+                let Some(body) = read_small_body(reader, declared).await else {
+                    return;
+                };
+                if generation.is_current() {
+                    super::file_pull::host_on_fetch(
+                        &app,
+                        &local_identity,
+                        &sender_identity,
+                        window_id,
+                        grant_token,
+                        &body,
+                    );
+                }
+            }
+            StreamMeta::Revoke { declared, .. } => {
+                let Some(body) = read_small_body(reader, declared).await else {
+                    return;
+                };
+                if generation.is_current() {
+                    super::file_pull::host_on_revoke(&sender_identity, &body);
                 }
             }
             StreamMeta::File {
@@ -401,6 +408,19 @@ pub(crate) fn on_stream_opened(
                 grant_token,
                 declared,
             } => {
+                if super::file_pull::wants_file(&sender_identity, &operation_id, index) {
+                    super::file_pull::on_pull_file(
+                        &sender_identity,
+                        operation_id,
+                        index,
+                        grant_token,
+                        declared,
+                        reader,
+                        generation,
+                    )
+                    .await;
+                    return;
+                }
                 on_file(
                     &app,
                     &local_identity,
@@ -421,7 +441,7 @@ pub(crate) fn on_stream_opened(
 // ------------------------------------------------------------------- host side
 
 /// Does sender still hold the active control grant for this shared window?
-fn sender_holds_grant(
+pub(super) fn sender_holds_grant(
     state: &SessionState,
     local_identity: &str,
     sender: &str,
@@ -456,7 +476,7 @@ fn sender_holds_grant(
     is_authorized_input(&probe)
 }
 
-fn emit_status(app: &AppHandle, status: FileDropStatus) {
+pub(super) fn emit_status(app: &AppHandle, status: FileDropStatus) {
     let _ = app.emit(FILE_DROP_STATUS_EVENT, status);
 }
 
@@ -555,6 +575,18 @@ async fn send_answer(
     accepted: bool,
     reason: Option<&str>,
 ) -> Result<(), String> {
+    send_answer_for(app, target, operation_id, accepted, reason, None).await
+}
+
+/// `index` limits a pull refusal to one file of the offer.
+pub(super) async fn send_answer_for(
+    app: &AppHandle,
+    target: &str,
+    operation_id: &str,
+    accepted: bool,
+    reason: Option<&str>,
+    index: Option<usize>,
+) -> Result<(), String> {
     let state = app
         .try_state::<SessionState>()
         .ok_or("session state is not available")?;
@@ -566,6 +598,7 @@ async fn send_answer(
         operation_id: operation_id.to_string(),
         accepted,
         reason: reason.map(str::to_string),
+        index,
     })
     .map_err(|error| error.to_string())?;
     let mut attributes = HashMap::new();
@@ -594,7 +627,7 @@ fn downloads_petal_dir(app: &AppHandle) -> Option<PathBuf> {
     Some(dir)
 }
 
-async fn answer_file_drop_inner(
+pub(super) async fn answer_file_drop_inner(
     app: &AppHandle,
     operation_id: &str,
     approve: bool,
@@ -612,16 +645,13 @@ async fn answer_file_drop_inner(
         file_count: request.files.len(),
         reason,
     };
-    if let PendingKind::Pull { paths, sizes } = request.kind {
-        return answer_pull(
+    if matches!(request.kind, PendingKind::Pull) {
+        return super::file_pull::host_answer(
             app,
             operation_id,
             request.sender,
             request.window_id,
             request.grant_token,
-            request.files,
-            paths,
-            sizes,
             approve,
             deny_reason,
         )
@@ -684,7 +714,6 @@ async fn answer_file_drop_inner(
             saved: 0,
             dest_dir,
             expires: Instant::now() + ACCEPTED_TTL,
-            from_host: false,
         },
     );
     log::info!(
@@ -703,7 +732,7 @@ fn claim_file(
     index: usize,
     grant_token: &str,
     declared: u64,
-) -> Result<(u32, DropFile, PathBuf, bool), FileTransferError> {
+) -> Result<(u32, DropFile, PathBuf), FileTransferError> {
     let now = Instant::now();
     let mut map = accepted().lock_unpoisoned();
     map.retain(|_, a| a.expires > now);
@@ -725,12 +754,7 @@ fn claim_file(
         return Err(FileTransferError::SizeMismatch);
     }
     batch.progress[index] = Some(false);
-    Ok((
-        batch.window_id,
-        file,
-        batch.dest_dir.clone(),
-        batch.from_host,
-    ))
+    Ok((batch.window_id, file, batch.dest_dir.clone()))
 }
 
 /// Mark slot done; returns (saved, total, finished) for the batch.
@@ -801,7 +825,7 @@ async fn on_file(
     mut reader: livekit::ByteStreamReader,
     generation: RoomGeneration,
 ) {
-    let (window_id, file, dest_dir, from_host) =
+    let (window_id, file, dest_dir) =
         match claim_file(&operation_id, sender, index, &grant_token, declared) {
             Ok(claimed) => claimed,
             Err(error) => {
@@ -815,19 +839,14 @@ async fn on_file(
     let Some(state) = app.try_state::<SessionState>() else {
         return;
     };
-    // Receiving a drop (host): the sender must still hold the grant. Receiving
-    // a pull (controller): the host's remote window must still be open.
-    let still_valid = if from_host {
-        remote_window_exists(sender, window_id)
-    } else {
-        sender_holds_grant(
-            state.inner(),
-            local_identity,
-            sender,
-            window_id,
-            &grant_token,
-        )
-    };
+    // Receiving a drop (host): the sender must still hold the grant.
+    let still_valid = sender_holds_grant(
+        state.inner(),
+        local_identity,
+        sender,
+        window_id,
+        &grant_token,
+    );
     if !generation.is_current() || !still_valid {
         let _ = finish_file(&operation_id, index, false);
         log::info!("file-transfer: dropped incoming file stream: not-authorized");
@@ -880,7 +899,7 @@ async fn on_file(
             emit_status(
                 app,
                 FileDropStatus {
-                    role: if from_host { "viewer" } else { "host" },
+                    role: "host",
                     window_id,
                     peer_identity: sender.to_string(),
                     operation_id: operation_id.clone(),
@@ -905,290 +924,6 @@ pub async fn remote_control_answer_file_drop(
     approve: bool,
 ) -> bool {
     answer_file_drop_inner(&app, &operation_id, approve, "consent-denied").await
-}
-
-// ------------------------------------------------------------- pull (host)
-
-/// Host: the controller's Copy left a file list on this host's clipboard.
-/// Ask the sharer once for the whole list; nothing leaves before approval.
-/// Only plain files are offered (no folders yet). Never logs names or paths.
-pub(crate) fn host_offer_pull(
-    app: &AppHandle,
-    controller_id: &str,
-    window_id: u32,
-    grant_token: &str,
-    operation_id: &str,
-    paths: Vec<PathBuf>,
-) {
-    let refuse = |reason: &'static str| {
-        log::info!("file-transfer: pull for window {window_id} refused: {reason}");
-        let app = app.clone();
-        let target = controller_id.to_string();
-        let operation_id = operation_id.to_string();
-        tauri::async_runtime::spawn(async move {
-            let _ = send_answer(&app, &target, &operation_id, false, Some(reason)).await;
-        });
-    };
-    let Some(state) = app.try_state::<SessionState>() else {
-        return;
-    };
-    let state = state.inner();
-    let Some((_, local_identity)) = state.control_channel_snapshot() else {
-        return;
-    };
-    if !sender_holds_grant(
-        state,
-        &local_identity,
-        controller_id,
-        window_id,
-        grant_token,
-    ) {
-        refuse("not-authorized");
-        return;
-    }
-    let mut files = Vec::with_capacity(paths.len());
-    let mut sizes = Vec::with_capacity(paths.len());
-    for path in &paths {
-        let Ok(meta) = std::fs::metadata(path) else {
-            refuse("unreadable");
-            return;
-        };
-        if !meta.is_file() {
-            refuse("not-a-file");
-            return;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            refuse("name-not-unicode");
-            return;
-        };
-        files.push(DropFile {
-            name: name.to_string(),
-            size: meta.len(),
-        });
-        sizes.push(meta.len());
-    }
-    let request = DropRequest {
-        operation_id: operation_id.to_string(),
-        files,
-    };
-    if let Err(error) = rft::validate_drop_request(&request) {
-        refuse(error.code());
-        return;
-    }
-    let now = Instant::now();
-    {
-        let mut map = pending().lock_unpoisoned();
-        map.retain(|_, p| p.deadline > now);
-        if map.contains_key(operation_id) {
-            return;
-        }
-        if map.values().filter(|p| p.sender == controller_id).count() >= 3 {
-            drop(map);
-            refuse("too-many-pending");
-            return;
-        }
-        map.insert(
-            operation_id.to_string(),
-            PendingDrop {
-                sender: controller_id.to_string(),
-                window_id,
-                grant_token: grant_token.to_string(),
-                files: request.files.clone(),
-                deadline: now + CONSENT_TIMEOUT,
-                kind: PendingKind::Pull { paths, sizes },
-            },
-        );
-    }
-    log::info!(
-        "file-transfer: pull of {} file(s) from window {window_id}; asking the sharer",
-        request.files.len()
-    );
-    let payload = ControlConsentRequestedPayload {
-        kind: ControlConsentPromptKind::FilePull,
-        window_id,
-        controller_id: controller_id.to_string(),
-        controller_name: controller_display_name(state, controller_id),
-        window_title: state.active_share_source_title(window_id),
-        timeout_ms: CONSENT_TIMEOUT.as_millis() as u64,
-        operation_id: Some(operation_id.to_string()),
-        files: Some(request.files),
-    };
-    let _ = app.emit("control-consent-requested", payload);
-    let app = app.clone();
-    let operation_id = operation_id.to_string();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(CONSENT_TIMEOUT).await;
-        if pending().lock_unpoisoned().get(&operation_id).is_some() {
-            answer_file_drop_inner(&app, &operation_id, false, "consent-timed-out").await;
-        }
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn answer_pull(
-    app: &AppHandle,
-    operation_id: &str,
-    controller_id: String,
-    window_id: u32,
-    grant_token: String,
-    files: Vec<DropFile>,
-    paths: Vec<PathBuf>,
-    sizes: Vec<u64>,
-    approve: bool,
-    deny_reason: &'static str,
-) -> bool {
-    let status = |status: &'static str, reason: Option<&'static str>| FileDropStatus {
-        role: "host",
-        window_id,
-        peer_identity: controller_id.clone(),
-        operation_id: operation_id.to_string(),
-        status,
-        file_count: files.len(),
-        reason,
-    };
-    if !approve {
-        log::info!("file-transfer: pull from window {window_id} denied ({deny_reason})");
-        let _ = send_answer(app, &controller_id, operation_id, false, Some(deny_reason)).await;
-        emit_status(app, status("denied", Some(deny_reason)));
-        return true;
-    }
-    let Some(state) = app.try_state::<SessionState>() else {
-        return false;
-    };
-    let Some((connection, local_identity)) = state.inner().control_channel_snapshot() else {
-        return false;
-    };
-    if !sender_holds_grant(
-        state.inner(),
-        &local_identity,
-        &controller_id,
-        window_id,
-        &grant_token,
-    ) {
-        let _ = send_answer(
-            app,
-            &controller_id,
-            operation_id,
-            false,
-            Some("not-authorized"),
-        )
-        .await;
-        emit_status(app, status("failed", Some("not-authorized")));
-        return false;
-    }
-    outgoing().lock_unpoisoned().insert(
-        operation_id.to_string(),
-        OutgoingDrop {
-            role: "host",
-            target: controller_id.clone(),
-            window_id,
-            grant_token: grant_token.clone(),
-            paths,
-            sizes,
-            created: Instant::now(),
-        },
-    );
-    let body = match serde_json::to_vec(&DropRequest {
-        operation_id: operation_id.to_string(),
-        files: files.clone(),
-    }) {
-        Ok(body) => body,
-        Err(_) => return false,
-    };
-    let mut attributes = HashMap::new();
-    attributes.insert("kind".to_string(), KIND_OFFER.to_string());
-    attributes.insert("windowId".to_string(), window_id.to_string());
-    attributes.insert("grantToken".to_string(), grant_token);
-    let options = livekit::StreamByteOptions {
-        topic: rft::REMOTE_FILE_TRANSFER_TOPIC.to_string(),
-        attributes,
-        destination_identities: vec![livekit::prelude::ParticipantIdentity(controller_id.clone())],
-        id: None,
-        mime_type: Some(JSON_MIME.to_string()),
-        name: Some(String::new()),
-        total_length: Some(body.len() as u64),
-    };
-    if connection
-        .room()
-        .local_participant()
-        .send_bytes(body, options)
-        .await
-        .is_err()
-    {
-        outgoing().lock_unpoisoned().remove(operation_id);
-        emit_status(app, status("failed", Some("stream-open-failed")));
-        return false;
-    }
-    log::info!(
-        "file-transfer: pull from window {window_id} approved ({} file(s)); offer sent",
-        files.len()
-    );
-    emit_status(app, status("awaitingConsent", None));
-    true
-}
-
-/// Controller: the host offers the files our Copy selected. Accept only an
-/// offer matching our own recent Copy, then let the host stream them.
-async fn viewer_on_offer(
-    app: &AppHandle,
-    sender: &str,
-    window_id: u32,
-    grant_token: String,
-    body: &[u8],
-) {
-    let Ok(request) = serde_json::from_slice::<DropRequest>(body) else {
-        return;
-    };
-    if rft::validate_drop_request(&request).is_err() {
-        log::info!("file-transfer: dropped invalid file offer");
-        return;
-    }
-    if !take_expected_pull(&request.operation_id, sender, window_id, &grant_token)
-        || !remote_window_exists(sender, window_id)
-    {
-        log::info!("file-transfer: dropped unexpected file offer");
-        return;
-    }
-    let Some(dest_dir) = downloads_petal_dir(app) else {
-        let _ = send_answer(
-            app,
-            sender,
-            &request.operation_id,
-            false,
-            Some("no-destination"),
-        )
-        .await;
-        return;
-    };
-    let count = request.files.len();
-    accepted().lock_unpoisoned().insert(
-        request.operation_id.clone(),
-        AcceptedDrop {
-            sender: sender.to_string(),
-            window_id,
-            grant_token,
-            progress: vec![None; count],
-            files: request.files,
-            saved: 0,
-            dest_dir,
-            expires: Instant::now() + ACCEPTED_TTL,
-            from_host: true,
-        },
-    );
-    log::info!("file-transfer: accepted file offer ({count} file(s)) for window {window_id}");
-    let _ = send_answer(app, sender, &request.operation_id, true, None).await;
-    emit_status(
-        app,
-        FileDropStatus {
-            role: "viewer",
-            window_id,
-            peer_identity: sender.to_string(),
-            operation_id: request.operation_id,
-            status: "receiving",
-            file_count: count,
-            reason: None,
-        },
-    );
 }
 
 // ----------------------------------------------------------------- viewer side
@@ -1301,13 +1036,17 @@ pub async fn remote_file_drop_send(
 }
 
 /// Reason codes a host may send back; anything else is shown as "failed".
-fn known_reason(reason: Option<&str>) -> &'static str {
+pub(super) fn known_reason(reason: Option<&str>) -> &'static str {
     match reason {
         Some("consent-denied") => "consent-denied",
         Some("consent-timed-out") => "consent-timed-out",
         Some("not-authorized") => "not-authorized",
         Some("no-destination") => "no-destination",
         Some("too-many-pending") => "too-many-pending",
+        Some("offer-expired") => "offer-expired",
+        Some("unknown-file") => "unknown-file",
+        Some("unreadable") => "unreadable",
+        Some("size-mismatch") => "size-mismatch",
         _ => "refused",
     }
 }
@@ -1316,30 +1055,9 @@ fn viewer_on_answer(app: &AppHandle, sender: &str, body: &[u8]) {
     let Ok(answer) = serde_json::from_slice::<DropAnswer>(body) else {
         return;
     };
-    // A refused pull: the host declined our Copy's files.
-    if !answer.accepted {
-        let expected = {
-            let mut map = expected_pulls().lock_unpoisoned();
-            match map.get(&answer.operation_id) {
-                Some(e) if e.owner == sender => map.remove(&answer.operation_id),
-                _ => None,
-            }
-        };
-        if let Some(e) = expected {
-            emit_status(
-                app,
-                FileDropStatus {
-                    role: "viewer",
-                    window_id: e.window_id,
-                    peer_identity: sender.to_string(),
-                    operation_id: answer.operation_id.clone(),
-                    status: "pullDenied",
-                    file_count: 0,
-                    reason: Some(known_reason(answer.reason.as_deref())),
-                },
-            );
-            return;
-        }
+    // A refusal of a pull (lazy file clipboard) is the pull module's.
+    if super::file_pull::controller_on_answer(app, sender, &answer) {
+        return;
     }
     let Some(batch) = ({
         let mut map = outgoing().lock_unpoisoned();
@@ -1418,6 +1136,29 @@ async fn send_one_file(
     path: &std::path::Path,
     size: u64,
 ) -> Result<(), &'static str> {
+    send_file_stream(
+        app,
+        &batch.target,
+        &batch.grant_token,
+        operation_id,
+        index,
+        path,
+        size,
+    )
+    .await
+}
+
+/// Stream one local file to `target` as a `file` stream, exactly `size`
+/// bytes, throttled so input is never stuck behind it.
+pub(super) async fn send_file_stream(
+    app: &AppHandle,
+    target: &str,
+    grant_token: &str,
+    operation_id: &str,
+    index: usize,
+    path: &std::path::Path,
+    size: u64,
+) -> Result<(), &'static str> {
     let state = app.try_state::<SessionState>().ok_or("no-session")?;
     let (connection, _) = state
         .inner()
@@ -1433,11 +1174,11 @@ async fn send_one_file(
     attributes.insert("kind".to_string(), KIND_FILE.to_string());
     attributes.insert("operationId".to_string(), operation_id.to_string());
     attributes.insert("index".to_string(), index.to_string());
-    attributes.insert("grantToken".to_string(), batch.grant_token.clone());
+    attributes.insert("grantToken".to_string(), grant_token.to_string());
     let options = livekit::StreamByteOptions {
         topic: rft::REMOTE_FILE_TRANSFER_TOPIC.to_string(),
         attributes,
-        destination_identities: vec![livekit::prelude::ParticipantIdentity(batch.target.clone())],
+        destination_identities: vec![livekit::prelude::ParticipantIdentity(target.to_string())],
         id: None,
         mime_type: Some(FILE_MIME.to_string()),
         name: Some(String::new()),
@@ -1553,6 +1294,53 @@ mod tests {
             stream_meta(&info(KIND_OFFER, JSON_MIME, Some(9), &[("windowId", "4")])),
             None
         );
+        let fetch = info(
+            KIND_FETCH,
+            JSON_MIME,
+            Some(60),
+            &[("windowId", "4"), ("grantToken", "t")],
+        );
+        assert_eq!(
+            stream_meta(&fetch),
+            Some(StreamMeta::Fetch {
+                window_id: 4,
+                grant_token: "t".into(),
+                declared: 60
+            })
+        );
+        let revoke = info(
+            KIND_REVOKE,
+            JSON_MIME,
+            Some(50),
+            &[("windowId", "4"), ("grantToken", "t")],
+        );
+        assert_eq!(
+            stream_meta(&revoke),
+            Some(StreamMeta::Revoke {
+                window_id: 4,
+                grant_token: "t".into(),
+                declared: 50
+            })
+        );
+        // fetch/revoke carry no file bytes: JSON only, no extra attributes
+        assert_eq!(
+            stream_meta(&info(
+                KIND_FETCH,
+                FILE_MIME,
+                Some(60),
+                &[("windowId", "4"), ("grantToken", "t")]
+            )),
+            None
+        );
+        assert_eq!(
+            stream_meta(&info(
+                KIND_REVOKE,
+                JSON_MIME,
+                Some(50),
+                &[("windowId", "4"), ("grantToken", "t"), ("index", "1")]
+            )),
+            None
+        );
         // wrong mime, missing/extra attributes, empty token, oversize, unknown kind
         assert_eq!(
             stream_meta(&info(
@@ -1646,7 +1434,6 @@ mod tests {
                 saved: 0,
                 dest_dir: PathBuf::from("dest"),
                 expires: Instant::now() + ACCEPTED_TTL,
-                from_host: false,
             },
         );
         assert_eq!(
@@ -1666,8 +1453,8 @@ mod tests {
             Err(FileTransferError::UnknownFile)
         );
         assert_eq!(
-            claim_file(op, "viewer", 0, "t", 3).map(|c| (c.1.name, c.3)),
-            Ok(("a.txt".to_string(), false))
+            claim_file(op, "viewer", 0, "t", 3).map(|c| c.1.name),
+            Ok("a.txt".to_string())
         );
         assert_eq!(
             claim_file(op, "viewer", 0, "t", 3).map(|c| c.0),
@@ -1705,29 +1492,12 @@ mod tests {
     }
 
     #[test]
-    fn only_our_own_recent_copy_can_bring_files_in() {
-        let op = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        assert!(
-            !take_expected_pull(op, "host", 1, "t"),
-            "nothing expected yet"
-        );
-        expect_pull(op, "host", 1, "t");
-        assert!(!take_expected_pull(op, "intruder", 1, "t"));
-        assert!(!take_expected_pull(op, "host", 2, "t"));
-        assert!(!take_expected_pull(op, "host", 1, "stale"));
-        assert!(take_expected_pull(op, "host", 1, "t"));
-        assert!(
-            !take_expected_pull(op, "host", 1, "t"),
-            "one offer per Copy"
-        );
-    }
-
-    #[test]
     fn answer_round_trips_and_unknown_reasons_collapse() {
         let a = DropAnswer {
             operation_id: OP.into(),
             accepted: false,
             reason: Some("consent-denied".into()),
+            index: None,
         };
         let json = serde_json::to_string(&a).unwrap();
         assert_eq!(
@@ -1735,7 +1505,12 @@ mod tests {
             format!(r#"{{"operationId":"{OP}","accepted":false,"reason":"consent-denied"}}"#)
         );
         assert_eq!(serde_json::from_str::<DropAnswer>(&json).unwrap(), a);
+        let per_file = r#"{"operationId":"0123456789abcdef0123456789abcdef","accepted":false,"reason":"unreadable","index":2}"#;
+        let parsed = serde_json::from_str::<DropAnswer>(per_file).unwrap();
+        assert_eq!(parsed.index, Some(2));
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), per_file);
         assert_eq!(known_reason(Some("<script>")), "refused");
+        assert_eq!(known_reason(Some("offer-expired")), "offer-expired");
         assert_eq!(known_reason(Some("consent-timed-out")), "consent-timed-out");
     }
 }

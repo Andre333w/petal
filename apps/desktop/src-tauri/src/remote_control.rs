@@ -39,6 +39,9 @@ use crate::remote_control_redundant::{self as redundant, InputBundle, SequencerO
 // so it reuses the grant checks below; see its header for the wire protocol.
 #[path = "remote_control_file_drop.rs"]
 pub mod file_drop;
+// Pulling files from a remote window: a lazy clipboard (see its header).
+#[path = "remote_control_file_pull.rs"]
+pub mod file_pull;
 struct MacPlatformControl;
 
 impl PlatformControl for MacPlatformControl {
@@ -5764,14 +5767,14 @@ fn execute_host_clipboard_copy(
             }
             let bytes = match clipboard.read_transfer_text() {
                 Ok(bytes) => bytes,
-                // Feature 2: copied files are offered (after the sharer's
-                // consent) instead of refused. Windows hosts only for now.
+                // Feature 2: copied files become an offer (manifest only; the
+                // sharer is asked at the first paste, not here). Windows hosts only.
                 #[cfg(target_os = "windows")]
                 Err(remote_clipboard::ClipboardError::FileTransfer) => {
                     if let (Some(paths), Some(token)) =
                         (remote_clipboard::read_file_list(), message.grant_token.as_deref())
                     {
-                        file_drop::host_offer_pull(
+                        file_pull::host_offer_pull(
                             app,
                             &message.controller_id,
                             message.window_id,
@@ -6859,8 +6862,14 @@ pub async fn remote_clipboard_copy(
         local_clipboard_sequence,
         expires_at: now + remote_clipboard::REMOTE_CLIPBOARD_OPERATION_TTL,
     });
-    // Feature 2: if the host's Copy selects files, it may offer them back.
-    file_drop::expect_pull(&operation_id, &target_user_id, window_id, &grant_token);
+    // Feature 2: if the host's Copy selects files, it may offer a manifest back.
+    file_pull::expect_pull(
+        &operation_id,
+        &target_user_id,
+        window_id,
+        &grant_token,
+        local_clipboard_sequence,
+    );
     let capable_target = share_instance_id.is_some();
     let request = RemoteClipboardCopyRequest {
         v: VERSION,
@@ -24842,7 +24851,13 @@ mod tests {
                 "authenticatedHost",
             ),
             (
-                "filePullAnswer",
+                "filePullFetch",
+                "reliable",
+                "host",
+                "authenticatedRemoteControlGrant",
+            ),
+            (
+                "filePullRevoke",
                 "reliable",
                 "host",
                 "authenticatedRemoteControlGrant",

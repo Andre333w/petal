@@ -211,12 +211,23 @@ enabled*.
   grant or leaving the room forgets pending and accepted batches. Names, paths
   and contents are not logged or sent in status/telemetry (counts and closed
   reason codes only); the LiveKit SFU can still read the transport.
-- **Native file pull is the consented B→A counterpart.** A controller's
-  native Copy that leaves a plain file list on a Windows host clipboard makes
-  the host ask its sharer once for exactly those files; nothing is read or
-  sent before Allow, the grant is re-checked at approval, and the controller
-  accepts only an offer tied to its own Copy from the last 60 s. Folders are
-  not offered; names and sizes reach the controller, paths never do.
+- **Native file pull is a lazy clipboard (like RDP's), consented at the
+  paste.** A controller's native Copy that leaves a plain file list on a
+  Windows host clipboard moves no bytes and asks nobody: the host keeps the
+  local paths (10 min TTL, one offer per controller, forgotten on revoke, on
+  the end of the grant, on leaving the room and on a newer Copy) and tells the
+  controller only a manifest. Names and sizes therefore reach the controller
+  BEFORE the sharer is asked; the controller already sees and steers that
+  window, but this is the one place a name leaves the host without a prompt
+  (paths and contents never do). The controller accepts a manifest only if it
+  matches its own Copy from the last 60 s and its local clipboard is
+  unchanged since, and publishes it on its system clipboard; a local paste
+  asks the host for each file, and the host asks its sharer once per offer, at
+  the first such request ("<name> pasted N files from you"). A paste inside
+  the controlled window is a plain local copy on the host and shows no prompt
+  (it could not be told apart from a deliberate pull, which is why consent
+  sits at the paste on the controller, not at the Copy). The grant is
+  re-checked at every request; folders are not offered.
 
 ## What is NOT enforced (known gaps)
 

@@ -81,16 +81,39 @@ test('file-drop code never logs names or paths', () => {
   }
 });
 
-test('pull (feature 2): controller copy messages and one consent per copied batch', () => {
-  assert.equal(fileDropViewerMessage(status('receiving')), 'Receiving 2 files…');
-  assert.equal(fileDropViewerMessage(status('saved')), 'Saved 2 files to Downloads/Petal.');
+test('pull (feature 2): lazy clipboard, one consent per offer at the first paste', () => {
   assert.equal(fileDropViewerMessage(status('pullDenied', { reason: 'consent-denied' })), 'The sharer declined to share the copied files.');
+  assert.equal(fileDropViewerMessage(status('pullDenied', { reason: 'consent-timed-out' })), 'The sharer did not answer the copy request.');
   assert.match(consentRoute, /current\?\.kind === 'fileDrop' \|\| current\?\.kind === 'filePull'/);
-  assert.match(consentRoute, /wants to copy/);
-  // The host offers only after consent; the controller accepts only its own Copy.
-  assert.match(fileDropRs, /kind: PendingKind::Pull \{ paths, sizes \}/);
-  assert.match(fileDropRs, /take_expected_pull\(&request\.operation_id, sender, window_id, &grant_token\)/);
+  assert.match(consentRoute, /pasted \{fileDrop\.files\.length === 1/);
+  const pullRs = read('../src-tauri/src/remote_control_file_pull.rs');
   const rc = read('../src-tauri/src/remote_control.rs');
-  assert.match(rc, /file_drop::expect_pull\(&operation_id, &target_user_id, window_id, &grant_token\);/);
+  const lazyRs = read('../src-tauri/src/remote_file_lazy.rs');
+  // The Copy asks nobody: the host keeps an offer and sends a manifest only.
+  const offerFn = pullRs.slice(pullRs.indexOf('pub(crate) fn host_offer_pull'), pullRs.indexOf('async fn send_json_stream'));
+  assert.doesNotMatch(offerFn, /ControlConsentRequestedPayload|control-consent-requested|PendingKind/);
+  // The question is asked at the first fetch (the controller's local paste).
+  const fetchFn = pullRs.slice(pullRs.indexOf('pub(super) fn host_on_fetch'), pullRs.indexOf('fn ask_consent'));
+  assert.match(fetchFn, /FetchDecision::AskConsent \{ files \}/);
+  assert.match(pullRs, /kind: PendingKind::Pull,/);
+  assert.match(lazyRs, /Consent::NotAsked => \{\s+offer\.consent = Consent::Asked;/);
+  // The controller accepts only its own recent Copy and an untouched clipboard.
+  assert.match(pullRs, /take_expected_pull\(\s*&request\.operation_id,\s*sender,\s*window_id,\s*&grant_token,\s*sequence_now,?\s*\)/);
+  assert.match(rc, /file_pull::expect_pull\(\s*&operation_id,\s*&target_user_id,\s*window_id,\s*&grant_token,\s*local_clipboard_sequence,?\s*\);/);
   assert.match(rc, /Err\(remote_clipboard::ClipboardError::FileTransfer\) => \{/);
+  assert.match(rc, /file_pull::host_offer_pull\(/);
+  // Pull saves nothing itself: no Downloads/Petal placement in the pull module.
+  assert.doesNotMatch(pullRs, /downloads_petal_dir|place_without_overwrite|download_dir/);
+});
+
+test('pull (feature 2) never logs names or paths', () => {
+  const sources = ['../src-tauri/src/remote_control_file_pull.rs', '../src-tauri/src/remote_file_lazy.rs', '../src-tauri/src/windows_file_clipboard.rs'];
+  for (const file of sources) {
+    const src = read(file);
+    const logLines = src.split('\n').filter((l) => /log::(info|warn|debug|error)!/.test(l));
+    assert.ok(logLines.length > 0 || file.endsWith('lazy.rs'), file);
+    for (const line of logLines) {
+      assert.doesNotMatch(line, /\.name|path|file_name|files\[/, line.trim());
+    }
+  }
 });

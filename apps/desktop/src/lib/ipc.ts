@@ -1299,7 +1299,7 @@ export type ControlConsentRequestedEvent =
       files: { name: string; size: number }[];
     }
   | {
-      /** One prompt for a batch of the sharer's own files a controller copied (feature 2). */
+      /** One prompt per offer, at the controller's first local paste of the sharer's files it copied remotely (feature 2). */
       kind: 'filePull';
       windowId: number;
       controllerId: string;

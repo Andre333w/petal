@@ -1992,7 +1992,13 @@
       "authority": "authenticatedHost"
     },
     {
-      "packet": "filePullAnswer",
+      "packet": "filePullFetch",
+      "reliability": "reliable",
+      "destination": "host",
+      "authority": "authenticatedRemoteControlGrant"
+    },
+    {
+      "packet": "filePullRevoke",
       "reliability": "reliable",
       "destination": "host",
       "authority": "authenticatedRemoteControlGrant"

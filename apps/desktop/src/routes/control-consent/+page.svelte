@@ -256,12 +256,12 @@
       role="alertdialog"
       aria-labelledby="consent-title"
       aria-describedby="consent-detail"
-      aria-label={isPull ? 'File copy request' : fileDrop ? 'File transfer request' : isEscalation ? 'Full control request' : 'Remote control request'}
+      aria-label={isPull ? 'File paste request' : fileDrop ? 'File transfer request' : isEscalation ? 'Full control request' : 'Remote control request'}
     >
       <div class="copy">
         <p class="title" id="consent-title">
           {#if fileDrop && isPull}
-            <span class="name">{requesterLabel}</span> wants to copy {fileDrop.files.length === 1 ? '1 file' : `${fileDrop.files.length} files`} from you ({formatFileSize(fileDropTotal)})
+            <span class="name">{requesterLabel}</span> pasted {fileDrop.files.length === 1 ? '1 file' : `${fileDrop.files.length} files`} from you ({formatFileSize(fileDropTotal)})
           {:else if fileDrop}
             <span class="name">{requesterLabel}</span> wants to send you {fileDrop.files.length === 1 ? '1 file' : `${fileDrop.files.length} files`} ({formatFileSize(fileDropTotal)})
           {:else if isEscalation}
@@ -272,7 +272,7 @@
         </p>
         <p class="detail" id="consent-detail">
           {#if fileDrop && isPull}
-            They copied these files in your shared window; Allow sends them a copy. Denies automatically in {secondsLeft}s.
+            They copied these files in your shared window and pasted them on their computer; Allow sends them a copy. Denies automatically in {secondsLeft}s.
           {:else if fileDrop}
             They will be saved to Downloads/Petal; nothing is replaced. Denies automatically in {secondsLeft}s.
           {:else if isEscalation}

@@ -187,6 +187,9 @@ mod updater;
 mod quit;
 mod remote_clipboard;
 mod remote_file_transfer;
+mod remote_file_lazy;
+#[cfg(target_os = "windows")]
+mod windows_file_clipboard;
 mod remote_control;
 mod remote_control_core;
 mod remote_control_redundant;

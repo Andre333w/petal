@@ -62,6 +62,9 @@ pub(super) const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// chunks with a short pause so input is never stuck behind a large file.
 const CHUNK_BYTES: usize = 64 * 1024;
 const CHUNK_PAUSE: Duration = Duration::from_millis(4);
+/// How often a file in flight re-checks that it may go on (control grant on
+/// the host, a refusal already reported on the viewer).
+pub(super) const GRANT_RECHECK: Duration = Duration::from_millis(200);
 pub(crate) const FILE_DROP_STATUS_EVENT: &str = "remote-file-transfer-status";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1256,10 +1259,25 @@ async fn on_file(
             .map_err(|_| FileTransferError::WriteFailed)?;
         let mut accounting = IncomingFile::new(declared);
         let mut last_touch = Instant::now();
+        let mut last_grant_check = Instant::now();
         loop {
             if last_touch.elapsed() >= Duration::from_secs(1) {
                 last_touch = Instant::now();
                 touch_batch(sender, &operation_id, last_touch);
+            }
+            // Revoking control (or the sender leaving) stops a file in
+            // flight, not only the next one.
+            if last_grant_check.elapsed() >= GRANT_RECHECK {
+                last_grant_check = Instant::now();
+                if !sender_holds_grant(
+                    state.inner(),
+                    local_identity,
+                    sender,
+                    window_id,
+                    &grant_token,
+                ) {
+                    return Err(FileTransferError::NotAuthorized);
+                }
             }
             let next = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, reader.next())
                 .await
@@ -1281,6 +1299,9 @@ async fn on_file(
     let placed = result.and_then(|()| {
         if !generation.is_current() {
             return Err(FileTransferError::UnknownFile);
+        }
+        if !sender_holds_grant(state.inner(), local_identity, sender, window_id, &grant_token) {
+            return Err(FileTransferError::NotAuthorized);
         }
         place_without_overwrite(&temp, &dest_dir, &file.name)
     });
@@ -1748,10 +1769,14 @@ pub(super) async fn send_file_stream(
         .map_err(|_| "stream-open-failed")?;
     let mut buffer = vec![0u8; CHUNK_BYTES];
     let mut remaining = size;
+    let mut last_check = Instant::now();
     while remaining > 0 {
-        if let Some(reason) = should_stop() {
-            let _ = writer.close_with_reason(reason).await;
-            return Err(reason);
+        if last_check.elapsed() >= GRANT_RECHECK {
+            last_check = Instant::now();
+            if let Some(reason) = should_stop() {
+                let _ = writer.close_with_reason(reason).await;
+                return Err(reason);
+            }
         }
         let want = usize::try_from(remaining.min(CHUNK_BYTES as u64)).unwrap_or(CHUNK_BYTES);
         let read = file

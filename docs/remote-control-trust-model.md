@@ -199,7 +199,8 @@ enabled*.
 - **Native file drop is a consented, one-way A→B extension.** Files dropped
   on a controlled remote window reach the sharer only when (1) the controller
   holds the active grant and token for that shared window, checked again at
-  approval and for every file stream, (2) the sharer approves the whole listed
+  approval and while every file streams (at least every 200 ms, so revoking
+  control stops a file in flight and nothing is saved), (2) the sharer approves the whole listed
   batch once in the consent panel (a 30 s timeout denies; nothing is
   pre-trusted), and (3) every name passes the remote-name policy
   (`remote_file_transfer.rs`: single plain component, no separators, `..`,
@@ -234,7 +235,8 @@ enabled*.
   the controlled window is a plain local copy on the host and shows no prompt
   (it could not be told apart from a deliberate pull, which is why consent
   sits at the paste on the controller, not at the Copy). The grant is
-  re-checked at every request; folders are not offered.
+  re-checked at every request and while a file streams (revoking control
+  stops a pulled file in flight); folders are not offered.
 - **Files, but not text, can be copied from a shared screen.** A Copy on a
   whole-screen share (Windows hosts; not a Petal View) must carry that share's
   exact envelope. The keystroke goes to whatever the sharer has in front, so the

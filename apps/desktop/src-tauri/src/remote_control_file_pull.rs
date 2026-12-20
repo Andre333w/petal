@@ -362,7 +362,7 @@ pub(super) fn host_on_fetch(
     };
     match decision {
         FetchDecision::Send { path, size } => {
-            spawn_send(app, sender, &grant_token, &operation_id, index, path, size);
+            spawn_send(app, window_id, sender, &grant_token, &operation_id, index, path, size);
         }
         FetchDecision::WaitForConsent => {}
         FetchDecision::Refuse(reason) => refuse(reason),
@@ -451,6 +451,7 @@ fn ask_consent(
 
 fn spawn_send(
     app: &AppHandle,
+    window_id: u32,
     controller_id: &str,
     grant_token: &str,
     operation_id: &str,
@@ -471,7 +472,7 @@ fn spawn_send(
             index,
             &path,
             size,
-            &|| None,
+            &|| still_allowed(&app, &controller_id, window_id, &grant_token),
         )
         .await
         {
@@ -487,6 +488,30 @@ fn spawn_send(
             .await;
         }
     });
+}
+
+/// May a pulled file still flow to this controller? Revoking control (or the
+/// controller leaving, or the offer being forgotten) stops a file in flight.
+fn still_allowed(
+    app: &AppHandle,
+    controller_id: &str,
+    window_id: u32,
+    grant_token: &str,
+) -> Option<&'static str> {
+    let state = app.try_state::<SessionState>()?;
+    let allowed = state
+        .inner()
+        .control_channel_snapshot()
+        .is_some_and(|(_, local_identity)| {
+            file_drop::sender_holds_grant(
+                state.inner(),
+                &local_identity,
+                controller_id,
+                window_id,
+                grant_token,
+            )
+        });
+    (!allowed).then_some("not-authorized")
 }
 
 /// The sharer answered the one question (or it timed out).
@@ -560,6 +585,7 @@ pub(super) async fn host_answer(
     for (index, path, size) in sends {
         spawn_send(
             app,
+            window_id,
             &controller_id,
             &grant_token,
             operation_id,

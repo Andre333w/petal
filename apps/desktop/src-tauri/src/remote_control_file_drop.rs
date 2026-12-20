@@ -47,8 +47,11 @@ pub(super) const JSON_MIME: &str = "application/json";
 pub(super) const FILE_MIME: &str = "application/octet-stream";
 /// Ceiling for the JSON request/answer bodies (100 names of <= 255 bytes fit).
 pub(super) const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
-/// How long an approved batch may take to arrive before the host forgets it.
-const ACCEPTED_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long an approved batch may sit without any progress (no file started,
+/// none in flight, no bytes) before the host forgets it. Counted from the
+/// last progress, not from the approval, so a long batch on a slow link that
+/// keeps moving is never cut off.
+const ACCEPTED_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 /// How long the viewer keeps a request it has not heard back about.
 const OUTGOING_TTL: Duration = Duration::from_secs(60);
 /// One stream may stall this long between chunks before the host gives up.
@@ -121,7 +124,27 @@ struct AcceptedDrop {
     progress: Vec<Option<bool>>,
     saved: usize,
     dest_dir: PathBuf,
-    expires: Instant,
+    /// Approval, a file starting or finishing, or bytes arriving.
+    last_progress: Instant,
+}
+
+impl AcceptedDrop {
+    /// Still worth keeping: a file is in flight (its stream has its own idle
+    /// timeout) or something happened within [ACCEPTED_IDLE_TTL].
+    fn is_live(&self, now: Instant) -> bool {
+        self.progress.contains(&Some(false))
+            || now.saturating_duration_since(self.last_progress) < ACCEPTED_IDLE_TTL
+    }
+}
+
+/// Bytes of an accepted batch arrived: it is making progress.
+fn touch_batch(sender: &str, operation_id: &str, now: Instant) {
+    if let Some(batch) = accepted()
+        .lock_unpoisoned()
+        .get_mut(&(sender.to_string(), operation_id.to_string()))
+    {
+        batch.last_progress = now;
+    }
 }
 
 #[derive(Debug)]
@@ -946,7 +969,7 @@ pub(super) async fn answer_file_drop_inner(
             files: request.files.clone(),
             saved: 0,
             dest_dir,
-            expires: Instant::now() + ACCEPTED_TTL,
+            last_progress: Instant::now(),
         },
     );
     log::info!(
@@ -966,9 +989,19 @@ fn claim_file(
     grant_token: &str,
     declared: u64,
 ) -> Result<(u32, DropFile, PathBuf), FileTransferError> {
-    let now = Instant::now();
+    claim_file_at(operation_id, sender, index, grant_token, declared, Instant::now())
+}
+
+fn claim_file_at(
+    operation_id: &str,
+    sender: &str,
+    index: usize,
+    grant_token: &str,
+    declared: u64,
+    now: Instant,
+) -> Result<(u32, DropFile, PathBuf), FileTransferError> {
     let mut map = accepted().lock_unpoisoned();
-    map.retain(|_, a| a.expires > now);
+    map.retain(|_, a| a.is_live(now));
     let batch = map
         .get_mut(&(sender.to_string(), operation_id.to_string()))
         .ok_or(FileTransferError::UnknownFile)?;
@@ -987,6 +1020,7 @@ fn claim_file(
         return Err(FileTransferError::SizeMismatch);
     }
     batch.progress[index] = Some(false);
+    batch.last_progress = now;
     Ok((batch.window_id, file, batch.dest_dir.clone()))
 }
 
@@ -1001,6 +1035,7 @@ fn finish_file(
     let mut map = accepted().lock_unpoisoned();
     let batch = map.get_mut(&key)?;
     batch.progress[index] = Some(true);
+    batch.last_progress = Instant::now();
     if saved {
         batch.saved += 1;
     }
@@ -1100,7 +1135,12 @@ async fn on_file(
             .await
             .map_err(|_| FileTransferError::NoFreeName)?;
         let mut accounting = IncomingFile::new(declared);
+        let mut last_touch = Instant::now();
         loop {
+            if last_touch.elapsed() >= Duration::from_secs(1) {
+                last_touch = Instant::now();
+                touch_batch(sender, &operation_id, last_touch);
+            }
             let next = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, reader.next())
                 .await
                 .map_err(|_| FileTransferError::SizeMismatch)?;
@@ -1692,7 +1732,7 @@ mod tests {
                 progress: vec![None, None],
                 saved: 0,
                 dest_dir: PathBuf::from("dest"),
-                expires: Instant::now() + ACCEPTED_TTL,
+                last_progress: Instant::now(),
             },
         );
         assert_eq!(
@@ -1729,6 +1769,48 @@ mod tests {
                 .get(&("viewer".to_string(), op.to_string()))
                 .is_none(),
             "finished batch is forgotten"
+        );
+    }
+
+    #[test]
+    fn a_batch_that_keeps_moving_outlives_the_idle_limit() {
+        let op = "cccccccccccccccccccccccccccccccc";
+        let key = ("slow".to_string(), op.to_string());
+        let file = |name: &str| DropFile {
+            name: name.into(),
+            size: 1,
+        };
+        let t0 = Instant::now();
+        accepted().lock_unpoisoned().insert(
+            key.clone(),
+            AcceptedDrop {
+                sender: "slow".into(),
+                window_id: 1,
+                grant_token: "t".into(),
+                files: vec![file("a"), file("b"), file("c")],
+                progress: vec![None, None, None],
+                saved: 0,
+                dest_dir: PathBuf::from("dest"),
+                last_progress: t0,
+            },
+        );
+        let min = |m: u64| t0 + Duration::from_secs(m * 60);
+        // File a takes 10 min, file b 10 more: 20 min after approval in total.
+        assert!(claim_file_at(op, "slow", 0, "t", 1, min(1)).is_ok());
+        touch_batch("slow", op, min(10));
+        accepted().lock_unpoisoned().get_mut(&key).unwrap().progress[0] = Some(true);
+        assert!(claim_file_at(op, "slow", 1, "t", 1, min(11)).is_ok());
+        touch_batch("slow", op, min(20));
+        accepted().lock_unpoisoned().get_mut(&key).unwrap().progress[1] = Some(true);
+        assert!(
+            claim_file_at(op, "slow", 2, "t", 1, min(21)).is_ok(),
+            "21 min after approval, but it never stalled"
+        );
+        accepted().lock_unpoisoned().get_mut(&key).unwrap().progress[2] = None;
+        // Now nothing moves for 16 min: forgotten.
+        assert_eq!(
+            claim_file_at(op, "slow", 2, "t", 1, min(37)).map(|c| c.0),
+            Err(FileTransferError::UnknownFile)
         );
     }
 

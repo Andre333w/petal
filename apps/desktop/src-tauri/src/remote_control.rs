@@ -5651,25 +5651,44 @@ fn clipboard_copy_message_if_authorized(
     trusted_sender: &str,
     request: &RemoteClipboardCopyRequest,
 ) -> Option<RemoteControlMessage> {
-    if request.target_user_id != local_identity
-        || request.controller_id != trusted_sender
-        || !remote_clipboard::operation_id_is_valid(&request.operation_id)
-        || request.grant_token.is_empty()
-        || request.target_kind.is_some() != request.share_instance_id.is_some()
+    // Closed reason codes only (no clipboard content, names or tokens).
+    let refuse = |reason: &str| {
+        log::info!(
+            "remote-control: copy request for window {} refused: {reason}",
+            request.window_id
+        );
+        None
+    };
+    if request.target_user_id != local_identity {
+        return refuse("not-addressed-to-us");
+    }
+    if request.controller_id != trusted_sender {
+        return refuse("sender-mismatch");
+    }
+    if !remote_clipboard::operation_id_is_valid(&request.operation_id) || request.grant_token.is_empty() {
+        return refuse("malformed");
+    }
+    if request.target_kind.is_some() != request.share_instance_id.is_some()
         || request.target_kind == Some(RemoteControlTargetKind::Unknown)
-        || state.active_share_frame(request.window_id).is_none()
-        || active_display_share(state, request.window_id)
     {
-        return None;
+        return refuse("bad-target-envelope");
+    }
+    if state.active_share_frame(request.window_id).is_none() {
+        return refuse("no-active-share");
+    }
+    if active_display_share(state, request.window_id) {
+        return refuse("display-share");
     }
     #[cfg(target_os = "windows")]
     if let (Some(target_kind), Some(share_instance_id)) =
         (request.target_kind, request.share_instance_id.as_deref())
     {
         use crate::windows_capture_target::TargetKind;
-        let target = state.control_target_snapshot(request.window_id, share_instance_id)?;
+        let Some(target) = state.control_target_snapshot(request.window_id, share_instance_id) else {
+            return refuse("share-instance-mismatch");
+        };
         if target_kind != RemoteControlTargetKind::Window || target.kind != TargetKind::Window {
-            return None;
+            return refuse("not-a-window-target");
         }
     }
     let message = clipboard_key_message(
@@ -5683,7 +5702,10 @@ fn clipboard_copy_message_if_authorized(
         ClipboardShortcut::Copy,
         RemoteControlAction::Down,
     );
-    is_authorized_input(&message).then_some(message)
+    if !is_authorized_input(&message) {
+        return refuse("not-authorized");
+    }
+    Some(message)
 }
 
 #[derive(Debug)]
@@ -5704,18 +5726,33 @@ fn execute_host_clipboard_copy(
     if !generation.is_current() {
         return None;
     }
-    let _clipboard_lock = remote_clipboard::try_clipboard_operation_lock()?;
+    let window_id = message.window_id;
+    let fail = |reason: &str| {
+        log::info!("remote-control: copy for window {window_id} failed: {reason}");
+    };
+    let Some(_clipboard_lock) = remote_clipboard::try_clipboard_operation_lock() else {
+        fail("clipboard-busy");
+        return None;
+    };
     if !remote_clipboard::reserve_copy_operation(
         &message.controller_id,
         &operation_id,
         Instant::now(),
     ) {
+        fail("duplicate-operation");
         return None;
     }
     let clipboard = remote_clipboard::system_clipboard();
-    let before = clipboard.sequence().ok()?;
+    let Ok(before) = clipboard.sequence() else {
+        fail("clipboard-unavailable");
+        return None;
+    };
     let deadline = Instant::now() + remote_clipboard::REMOTE_COPY_OBSERVATION_DEADLINE;
-    run_clipboard_shortcut(app, message.clone(), ClipboardShortcut::Copy).ok()?;
+    if let Err(error) = run_clipboard_shortcut(app, message.clone(), ClipboardShortcut::Copy) {
+        let _ = error;
+        fail("shortcut-not-delivered");
+        return None;
+    }
     loop {
         if !generation.is_current() {
             return None;
@@ -5745,7 +5782,14 @@ fn execute_host_clipboard_copy(
                     }
                     return None;
                 }
-                Err(_) => return None,
+                Err(error) => {
+                    fail(match error {
+                        remote_clipboard::ClipboardError::FileTransfer => "file-list-on-non-windows-host",
+                        remote_clipboard::ClipboardError::NoText => "no-text",
+                        _ => "unreadable",
+                    });
+                    return None;
+                }
             };
             #[cfg(feature = "cockpit-privileged")]
             cockpit_ledger::record_clipboard_replay(
@@ -5763,6 +5807,7 @@ fn execute_host_clipboard_copy(
             });
         }
         if Instant::now() >= deadline {
+            fail("clipboard-unchanged");
             return None;
         }
         std::thread::sleep(Duration::from_millis(10));

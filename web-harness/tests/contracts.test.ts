@@ -964,6 +964,8 @@ test('remote-control packet policy pins reliability, destination, and authority'
     { packet: 'filePullFetch', reliability: 'reliable', destination: 'host', authority: 'authenticatedRemoteControlGrant' },
     { packet: 'filePullRevoke', reliability: 'reliable', destination: 'host', authority: 'authenticatedRemoteControlGrant' },
     { packet: 'filePullStream', reliability: 'reliable', destination: 'controller', authority: 'authenticatedHost' },
+    { packet: 'fileTransferAckToHost', reliability: 'reliable', destination: 'host', authority: 'authenticatedController' },
+    { packet: 'fileTransferAckToController', reliability: 'reliable', destination: 'controller', authority: 'authenticatedHost' },
     { packet: 'filePullCancel', reliability: 'reliable', destination: 'host', authority: 'authenticatedRemoteControlGrant' },
     { packet: 'fileDropResult', reliability: 'reliable', destination: 'controller', authority: 'authenticatedHost' },
     { packet: 'redundantInputBundle', reliability: 'lossy', destination: 'host', authority: 'authenticatedController' },

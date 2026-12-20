@@ -42,6 +42,19 @@ const KIND_ANSWER: &str = "answer";
 const KIND_FILE: &str = "file";
 /// host -> viewer: what became of one file of a drop (saved or why not).
 const KIND_RESULT: &str = "result";
+/// receiver -> sender of a file: how much of it was consumed (flow control).
+const KIND_ACK: &str = "ack";
+/// Flow control version this build speaks.
+pub(crate) const FLOW_VERSION: u32 = 1;
+/// At most this many bytes of one file may be sent and not yet acknowledged.
+/// The SFU drops a receiver whose data channel buffer overflows, and file
+/// bytes share the reliable channel with clicks and keys, so the window is
+/// kept small: it bounds both.
+pub(crate) const FLOW_WINDOW: u64 = 1024 * 1024;
+/// A receiver acknowledges at least every this many bytes, and at the end.
+pub(crate) const FLOW_ACK_EVERY: u64 = 256 * 1024;
+/// A sender gives up when no acknowledgement arrives for this long.
+const FLOW_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const KIND_OFFER: &str = "offer";
 pub(super) const KIND_FETCH: &str = "fetch";
 pub(super) const KIND_REVOKE: &str = "revoke";
@@ -79,6 +92,20 @@ pub(crate) struct DropAnswer {
     /// Pull only: the refusal concerns this file of the offer, not all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) index: Option<usize>,
+    /// On an approval: the flow control this host speaks (it acknowledges
+    /// what it wrote). Absent from older hosts, which get the old pace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) flow: Option<u32>,
+}
+
+/// either direction `ack`: the receiver of file `index` has consumed
+/// `received` bytes of it (written to disk, or handed to the paste).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AckBody {
+    pub(crate) operation_id: String,
+    pub(crate) index: usize,
+    pub(crate) received: u64,
 }
 
 /// host -> viewer `result`: the outcome of one dropped file, so the viewer
@@ -297,6 +324,9 @@ pub(crate) enum StreamMeta {
     Result {
         declared: usize,
     },
+    Ack {
+        declared: usize,
+    },
     Offer {
         window_id: u32,
         grant_token: String,
@@ -401,6 +431,16 @@ pub(crate) fn stream_meta(info: &livekit::ByteStreamInfo) -> Option<StreamMeta> 
             }
             Some(StreamMeta::Result { declared })
         }
+        KIND_ACK => {
+            if info.mime_type != JSON_MIME || attrs.len() != 1 {
+                return None;
+            }
+            let declared = usize::try_from(total).ok()?;
+            if !(1..=MAX_CONTROL_BODY_BYTES).contains(&declared) {
+                return None;
+            }
+            Some(StreamMeta::Ack { declared })
+        }
         KIND_FILE => {
             if info.mime_type != FILE_MIME || attrs.len() != 4 {
                 return None;
@@ -489,6 +529,14 @@ pub(crate) fn on_stream_opened(
                     viewer_on_answer(&app, &sender_identity, &body);
                 }
             }
+            StreamMeta::Ack { declared } => {
+                let Some(body) = read_small_body(reader, declared).await else {
+                    return;
+                };
+                if generation.is_current() {
+                    on_ack(&sender_identity, &body);
+                }
+            }
             StreamMeta::Result { declared } => {
                 let Some(body) = read_small_body(reader, declared).await else {
                     return;
@@ -559,6 +607,7 @@ pub(crate) fn on_stream_opened(
             } => {
                 if super::file_pull::wants_file(&sender_identity, &operation_id, index) {
                     super::file_pull::on_pull_file(
+                        &app,
                         &sender_identity,
                         operation_id,
                         index,
@@ -919,6 +968,7 @@ pub(super) async fn send_answer_for(
         accepted,
         reason: reason.map(str::to_string),
         index,
+        flow: (accepted && index.is_none()).then_some(FLOW_VERSION),
     })
     .map_err(|error| error.to_string())?;
     let mut attributes = HashMap::new();
@@ -1274,6 +1324,8 @@ async fn on_file(
         let mut accounting = IncomingFile::new(declared);
         let mut last_touch = Instant::now();
         let mut last_grant_check = Instant::now();
+        let mut written: u64 = 0;
+        let mut acked: u64 = 0;
         loop {
             if last_touch.elapsed() >= Duration::from_secs(1) {
                 last_touch = Instant::now();
@@ -1302,6 +1354,11 @@ async fn on_file(
             out.write_all(&chunk)
                 .await
                 .map_err(|_| FileTransferError::WriteFailed)?;
+            written += chunk.len() as u64;
+            if written - acked >= FLOW_ACK_EVERY || written == declared {
+                acked = written;
+                send_ack(app, sender, &operation_id, index, written);
+            }
         }
         accounting.finish()?;
         out.flush()
@@ -1356,6 +1413,77 @@ async fn on_file(
             );
         }
     }
+}
+
+/// Sender side of flow control: bytes of one outgoing file the receiver has
+/// acknowledged. Keyed by (receiver identity, batch id, index), so only the
+/// receiver itself can move its window.
+struct FlowState {
+    acked: std::sync::atomic::AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+type FlowKey = (String, String, usize);
+
+fn flows() -> &'static Mutex<HashMap<FlowKey, std::sync::Arc<FlowState>>> {
+    static M: OnceLock<Mutex<HashMap<FlowKey, std::sync::Arc<FlowState>>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// An `ack` arrived: move that file's window (never backwards).
+fn on_ack(sender: &str, body: &[u8]) {
+    let Ok(ack) = serde_json::from_slice::<AckBody>(body) else {
+        return;
+    };
+    let key = (sender.to_string(), ack.operation_id, ack.index);
+    if let Some(flow) = flows().lock_unpoisoned().get(&key) {
+        flow.acked
+            .fetch_max(ack.received, std::sync::atomic::Ordering::Relaxed);
+        flow.notify.notify_one();
+    }
+}
+
+/// Receiver side: tell the sender how much of file `index` we consumed.
+pub(super) fn send_ack(app: &AppHandle, target: &str, operation_id: &str, index: usize, received: u64) {
+    let Ok(body) = serde_json::to_vec(&AckBody {
+        operation_id: operation_id.to_string(),
+        index,
+        received,
+    }) else {
+        return;
+    };
+    let app = app.clone();
+    let target = target.to_string();
+    tauri::async_runtime::spawn(async move {
+        let Some(state) = app.try_state::<SessionState>() else {
+            return;
+        };
+        let Some((connection, _)) = state.inner().control_channel_snapshot() else {
+            return;
+        };
+        let mut attributes = HashMap::new();
+        attributes.insert("kind".to_string(), KIND_ACK.to_string());
+        let options = livekit::StreamByteOptions {
+            topic: rft::REMOTE_FILE_TRANSFER_TOPIC.to_string(),
+            attributes,
+            destination_identities: vec![livekit::prelude::ParticipantIdentity(target)],
+            id: None,
+            mime_type: Some(JSON_MIME.to_string()),
+            name: Some(String::new()),
+            total_length: Some(body.len() as u64),
+        };
+        let _ = connection
+            .room()
+            .local_participant()
+            .send_bytes(body, options)
+            .await;
+    });
+}
+
+/// Should the sender wait before writing more? (pure; `sent` and `acked`
+/// in bytes of one file).
+pub(crate) fn flow_must_wait(sent: u64, acked: u64) -> bool {
+    sent.saturating_sub(acked) >= FLOW_WINDOW
 }
 
 /// Tell the viewer what became of file `index` (fire and forget).
@@ -1654,6 +1782,7 @@ fn viewer_on_answer(app: &AppHandle, sender: &str, body: &[u8]) {
         return;
     }
     emit_status(app, status("sending", None, batch.paths.len()));
+    let flow = answer.flow == Some(FLOW_VERSION);
     sent_drops().lock_unpoisoned().insert(
         answer.operation_id.clone(),
         SentDrop {
@@ -1670,7 +1799,7 @@ fn viewer_on_answer(app: &AppHandle, sender: &str, body: &[u8]) {
         let mut sent = 0usize;
         let mut failure = None;
         for (index, (path, size)) in batch.paths.iter().zip(&batch.sizes).enumerate() {
-            match send_one_file(&app, &batch, &operation_id, index, path, *size).await {
+            match send_one_file(&app, &batch, &operation_id, index, path, *size, flow).await {
                 Ok(()) => sent += 1,
                 Err(reason) => {
                     log::info!("file-transfer: sending file {index} of a batch failed: {reason}");
@@ -1725,6 +1854,7 @@ async fn send_one_file(
     index: usize,
     path: &std::path::Path,
     size: u64,
+    flow: bool,
 ) -> Result<(), &'static str> {
     send_file_stream(
         app,
@@ -1735,6 +1865,7 @@ async fn send_one_file(
         path,
         size,
         &|| sent_file_failed(operation_id, index),
+        flow,
     )
     .await
 }
@@ -1750,6 +1881,50 @@ pub(super) async fn send_file_stream(
     path: &std::path::Path,
     size: u64,
     should_stop: &(dyn Fn() -> Option<&'static str> + Send + Sync),
+    flow: bool,
+) -> Result<(), &'static str> {
+    // With a receiver that acknowledges, never get more than FLOW_WINDOW ahead
+    // of it; an older receiver gets the old fixed pace only.
+    let flow_key = (target.to_string(), operation_id.to_string(), index);
+    let flow_state = flow.then(|| {
+        let state = std::sync::Arc::new(FlowState {
+            acked: std::sync::atomic::AtomicU64::new(0),
+            notify: tokio::sync::Notify::new(),
+        });
+        flows()
+            .lock_unpoisoned()
+            .insert(flow_key.clone(), state.clone());
+        state
+    });
+    let result = send_file_stream_inner(
+        app,
+        target,
+        grant_token,
+        operation_id,
+        index,
+        path,
+        size,
+        should_stop,
+        flow_state.as_deref(),
+    )
+    .await;
+    if flow_state.is_some() {
+        flows().lock_unpoisoned().remove(&flow_key);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_file_stream_inner(
+    app: &AppHandle,
+    target: &str,
+    grant_token: &str,
+    operation_id: &str,
+    index: usize,
+    path: &std::path::Path,
+    size: u64,
+    should_stop: &(dyn Fn() -> Option<&'static str> + Send + Sync),
+    flow: Option<&FlowState>,
 ) -> Result<(), &'static str> {
     let state = app.try_state::<SessionState>().ok_or("no-session")?;
     let (connection, _) = state
@@ -1786,6 +1961,21 @@ pub(super) async fn send_file_stream(
     let mut remaining = size;
     let mut last_check = Instant::now();
     while remaining > 0 {
+        if let Some(flow) = flow {
+            let sent = size - remaining;
+            let stalled_since = Instant::now();
+            while flow_must_wait(sent, flow.acked.load(std::sync::atomic::Ordering::Relaxed)) {
+                if stalled_since.elapsed() >= FLOW_STALL_TIMEOUT {
+                    let _ = writer.close_with_reason("timed-out").await;
+                    return Err("timed-out");
+                }
+                if let Some(reason) = should_stop() {
+                    let _ = writer.close_with_reason(reason).await;
+                    return Err(reason);
+                }
+                let _ = tokio::time::timeout(GRANT_RECHECK, flow.notify.notified()).await;
+            }
+        }
         if last_check.elapsed() >= GRANT_RECHECK {
             last_check = Instant::now();
             if let Some(reason) = should_stop() {
@@ -2127,6 +2317,30 @@ mod tests {
     }
 
     #[test]
+    fn a_sender_never_runs_more_than_the_window_ahead_of_the_acks() {
+        assert!(!flow_must_wait(0, 0));
+        assert!(!flow_must_wait(FLOW_WINDOW - 1, 0));
+        assert!(flow_must_wait(FLOW_WINDOW, 0));
+        assert!(!flow_must_wait(FLOW_WINDOW, FLOW_ACK_EVERY));
+        assert!(!flow_must_wait(10, 20), "an ack ahead of us never blocks");
+        let approval = serde_json::to_string(&DropAnswer {
+            operation_id: "x".into(),
+            accepted: true,
+            reason: None,
+            index: None,
+            flow: Some(FLOW_VERSION),
+        })
+        .unwrap();
+        assert_eq!(approval, r#"{"operationId":"x","accepted":true,"flow":1}"#);
+        // An older host's approval has no flow: the old fixed pace.
+        let old: DropAnswer = serde_json::from_str(r#"{"operationId":"x","accepted":true}"#).unwrap();
+        assert_eq!(old.flow, None);
+        let ack: AckBody =
+            serde_json::from_str(r#"{"operationId":"x","index":2,"received":262144}"#).unwrap();
+        assert_eq!(ack.received, FLOW_ACK_EVERY);
+    }
+
+    #[test]
     fn the_viewer_counts_the_hosts_results_once_each() {
         let mut batch = SentDrop {
             role: "viewer",
@@ -2213,6 +2427,7 @@ mod tests {
             accepted: false,
             reason: Some("consent-denied".into()),
             index: None,
+            flow: None,
         };
         let json = serde_json::to_string(&a).unwrap();
         assert_eq!(

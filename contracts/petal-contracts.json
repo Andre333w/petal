@@ -2092,6 +2092,18 @@
       "authority": "authenticatedRemoteControlGrant"
     },
     {
+      "packet": "fileTransferAckToController",
+      "reliability": "reliable",
+      "destination": "controller",
+      "authority": "authenticatedHost"
+    },
+    {
+      "packet": "fileTransferAckToHost",
+      "reliability": "reliable",
+      "destination": "host",
+      "authority": "authenticatedController"
+    },
+    {
       "packet": "redundantInputBundle",
       "reliability": "lossy",
       "destination": "host",

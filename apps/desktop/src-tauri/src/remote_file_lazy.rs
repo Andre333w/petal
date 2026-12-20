@@ -48,6 +48,10 @@ const FILE_NAME_UNITS: usize = 260;
 pub(crate) struct FetchBody {
     pub(crate) operation_id: String,
     pub(crate) index: usize,
+    /// Flow control the reader speaks (`1`: it acknowledges what it consumed,
+    /// see `file_drop::FLOW_VERSION`). Absent from older controllers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) flow: Option<u32>,
 }
 
 /// controller -> host `revoke`: the controller's clipboard no longer holds the offer.
@@ -1101,10 +1105,13 @@ mod tests {
         let body = FetchBody {
             operation_id: OP.into(),
             index: 3,
+            flow: None,
         };
         let json = serde_json::to_string(&body).unwrap();
         assert_eq!(json, format!(r#"{{"operationId":"{OP}","index":3}}"#));
         assert_eq!(serde_json::from_str::<FetchBody>(&json).unwrap(), body);
+        let with_flow = r#"{"operationId":"0123456789abcdef0123456789abcdef","index":3,"flow":1}"#;
+        assert_eq!(serde_json::from_str::<FetchBody>(with_flow).unwrap().flow, Some(1));
         let revoke = serde_json::to_string(&RevokeBody {
             operation_id: OP.into(),
         })

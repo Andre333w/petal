@@ -1234,6 +1234,17 @@ longer only refused, but it also moves nothing and asks nobody:
    its end, or its read failed or timed out; the host stops that file's
    stream. An older host ignores the kind and sends the rest as before.
 
+Flow control (version 1). A receiver acknowledges what it consumed with
+`ack` (only a `kind` attribute; body `{operationId, index, received}`): the
+host after writing to disk, the controller after handing bytes to the paste,
+at least every 256 KiB and at the end. A sender that knows its receiver
+speaks it (the host's approval carries `"flow": 1`; a controller's `fetch`
+carries `"flow": 1`) never has more than 1 MiB of a file sent and not yet
+acknowledged, and gives up after 30 s without an acknowledgement. Without the
+field (an older peer) the sender keeps the old fixed pace. Unbounded sending
+was a real failure: the SFU drops a receiver whose data channel buffer
+overflows ("data channel buffer is full"), which ended the whole session.
+
 After each dropped file the host sends `result` (host → viewer, JSON, only a
 `kind` attribute; body `{operationId, index, saved, reason?}` with a closed
 reason code such as `size-mismatch`, `write-failed`, `no-free-name` or
@@ -1290,6 +1301,7 @@ Transport policy is authoritative in the contract fixture:
 | `fileDropAnswer`, `fileDropResult` | reliable | controller | authenticated host |
 | `filePullOffer`, `filePullStream` | reliable | controller | authenticated host |
 | `filePullFetch`, `filePullRevoke`, `filePullCancel` | reliable | host | active remote-control grant |
+| `fileTransferAck` (to the sender of a file) | reliable | host or controller | authenticated receiver of that file |
 | `inputBundle` (redundant input, below) | lossy | host | authenticated controller |
 
 The exact machine-readable matrix is

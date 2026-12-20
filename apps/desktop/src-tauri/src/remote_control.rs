@@ -24962,6 +24962,18 @@ mod tests {
                 "authenticatedRemoteControlGrant",
             ),
             (
+                "fileTransferAckToController",
+                "reliable",
+                "controller",
+                "authenticatedHost",
+            ),
+            (
+                "fileTransferAckToHost",
+                "reliable",
+                "host",
+                "authenticatedController",
+            ),
+            (
                 "redundantInputBundle",
                 "lossy",
                 "host",

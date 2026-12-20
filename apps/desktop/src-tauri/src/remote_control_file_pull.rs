@@ -130,6 +130,8 @@ fn take_expected_pull(
 /// Room left / all grants dropped: forget every offer on both sides.
 pub(crate) fn clear_all() {
     host_offers().lock_unpoisoned().clear();
+    flow_pulls().lock_unpoisoned().clear();
+    cancelled_sends().lock_unpoisoned().clear();
     expected_pulls().lock_unpoisoned().clear();
     let slots = controller_offers().lock_unpoisoned().clear(None);
     fail_slots(slots, "offer-expired");
@@ -322,7 +324,21 @@ pub(super) fn host_on_fetch(
     let FetchBody {
         operation_id,
         index,
+        flow,
     } = fetch;
+    // Remember whether this controller acknowledges what it reads, for this
+    // fetch and for the ones queued behind the question.
+    {
+        let mut set = flow_pulls().lock_unpoisoned();
+        let key = (sender.to_string(), operation_id.clone());
+        if flow == Some(file_drop::FLOW_VERSION) {
+            if set.len() < 1024 {
+                set.insert(key);
+            }
+        } else {
+            set.remove(&key);
+        }
+    }
     let refuse = |reason: &'static str| {
         log::info!("file-transfer: fetch for window {window_id} refused: {reason}");
         let app = app.clone();
@@ -466,6 +482,9 @@ fn spawn_send(
     // A new read of this file starts clean, whatever an older paste cancelled.
     let key = (controller_id.clone(), operation_id.clone(), index);
     cancelled_sends().lock_unpoisoned().remove(&key);
+    let flow = flow_pulls()
+        .lock_unpoisoned()
+        .contains(&(controller_id.clone(), operation_id.clone()));
     tauri::async_runtime::spawn(async move {
         let result = file_drop::send_file_stream(
             &app,
@@ -483,6 +502,7 @@ fn spawn_send(
                         .then_some("cancelled")
                 })
             },
+            flow,
         )
         .await;
         cancelled_sends().lock_unpoisoned().remove(&key);
@@ -499,6 +519,12 @@ fn spawn_send(
             .await;
         }
     });
+}
+
+/// Offers whose controller speaks flow control: (controller, offer).
+fn flow_pulls() -> &'static Mutex<std::collections::HashSet<(String, String)>> {
+    static M: OnceLock<Mutex<std::collections::HashSet<(String, String)>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
 /// Pulled files whose paste let go before the end: (controller, offer, index).
@@ -807,6 +833,8 @@ pub(crate) fn start_fetch(
     let body = serde_json::to_vec(&FetchBody {
         operation_id: operation_id.to_string(),
         index,
+        // We acknowledge what the paste consumed, so the host keeps pace with it.
+        flow: Some(file_drop::FLOW_VERSION),
     })
     .map_err(|_| "encode-failed")?;
     let app = app.clone();
@@ -850,6 +878,7 @@ pub(crate) fn cancel_fetch(app: &AppHandle, operation_id: &str, index: usize) {
     let Ok(body) = serde_json::to_vec(&FetchBody {
         operation_id: operation_id.to_string(),
         index,
+        flow: None,
     }) else {
         return;
     };
@@ -878,6 +907,7 @@ pub(super) fn wants_file(sender: &str, operation_id: &str, index: usize) -> bool
 /// (backpressure: the network is not read faster than the paste target
 /// consumes). Exact-size accounting; a reader that went away is drained.
 pub(super) async fn on_pull_file(
+    app: &AppHandle,
     sender: &str,
     operation_id: String,
     index: usize,
@@ -906,6 +936,7 @@ pub(super) async fn on_pull_file(
     };
     let mut accounting = IncomingFile::new(declared);
     let mut listening = true;
+    let (mut handed, mut acked) = (0u64, 0u64);
     let failure = loop {
         if !generation.is_current() {
             break Some("offer-expired");
@@ -932,6 +963,14 @@ pub(super) async fn on_pull_file(
             // The paste target went away (or stopped reading): keep draining
             // so the stream ends cleanly, but stop buffering.
             listening = matches!(sent, Ok(Ok(())));
+            if listening {
+                // Acknowledge what the paste took, so the host keeps its pace.
+                handed += chunk.len() as u64;
+                if handed - acked >= file_drop::FLOW_ACK_EVERY || handed == declared {
+                    acked = handed;
+                    file_drop::send_ack(app, sender, &operation_id, index, handed);
+                }
+            }
         }
     };
     match failure {

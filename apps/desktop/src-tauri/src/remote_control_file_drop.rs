@@ -615,11 +615,43 @@ pub fn share_free_file_transfer(state: tauri::State<'_, SessionState>, window_id
     skips_question(state.inner(), window_id)
 }
 
-/// The sharer turns free file transfer on or off for one live share. Returns
-/// the resulting value; an unknown share stays off.
-#[tauri::command]
-pub fn set_share_free_file_transfer(
-    state: tauri::State<'_, SessionState>,
+/// How many of the sharer's live shares have free file transfer on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeFileTransferSummary {
+    pub shared: usize,
+    pub enabled: usize,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn summarize_free_file_transfer(
+    flags: impl IntoIterator<Item = bool>,
+) -> FreeFileTransferSummary {
+    flags.into_iter().fold(
+        FreeFileTransferSummary {
+            shared: 0,
+            enabled: 0,
+        },
+        |sum, on| FreeFileTransferSummary {
+            shared: sum.shared + 1,
+            enabled: sum.enabled + usize::from(on),
+        },
+    )
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FreeFileTransferChanged {
+    window_id: u32,
+    enabled: bool,
+}
+
+/// The one place that changes the mode, whichever control was clicked. The
+/// share record holds the state; every sharer-side window is told about it.
+/// Returns the resulting value; an unknown share stays off.
+pub(crate) fn apply_free_file_transfer(
+    app: &AppHandle,
+    state: &SessionState,
     window_id: u32,
     enabled: bool,
 ) -> bool {
@@ -633,14 +665,69 @@ pub fn set_share_free_file_transfer(
                 "file-transfer: free transfer for window {window_id} turned {} by the sharer",
                 if enabled { "ON" } else { "OFF" }
             );
+            let _ = app.emit(
+                "share-free-file-transfer-changed",
+                FreeFileTransferChanged { window_id, enabled },
+            );
+            crate::region_window::emit_region_view_options_changed(app, state, window_id);
         }
         enabled
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (state, window_id, enabled);
+        let _ = (app, state, window_id, enabled);
         false
     }
+}
+
+/// The sharer turns free file transfer on or off for one live share.
+#[tauri::command]
+pub fn set_share_free_file_transfer(
+    app: AppHandle,
+    state: tauri::State<'_, SessionState>,
+    window_id: u32,
+    enabled: bool,
+) -> bool {
+    apply_free_file_transfer(&app, state.inner(), window_id, enabled)
+}
+
+/// Free file transfer over all of the sharer's live shares, for the control in
+/// the meeting window. None where the host has no such mode.
+#[tauri::command]
+pub fn free_file_transfer_summary(
+    state: tauri::State<'_, SessionState>,
+) -> Option<FreeFileTransferSummary> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(summarize_free_file_transfer(
+            state
+                .shared_window_ids()
+                .into_iter()
+                .map(|id| state.share_free_file_transfer(id)),
+        ))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = state;
+        None
+    }
+}
+
+/// Set the mode on every share that is live right now. A share started later
+/// still starts with the mode off.
+#[tauri::command]
+pub fn set_all_shares_free_file_transfer(
+    app: AppHandle,
+    state: tauri::State<'_, SessionState>,
+    enabled: bool,
+) -> Option<FreeFileTransferSummary> {
+    #[cfg(target_os = "windows")]
+    for window_id in state.shared_window_ids() {
+        apply_free_file_transfer(&app, state.inner(), window_id, enabled);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (&app, enabled);
+    free_file_transfer_summary(state)
 }
 
 async fn send_answer(
@@ -1349,6 +1436,16 @@ pub(super) async fn send_file_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_transfer_summary_counts_live_shares() {
+        let sum = |flags: &[bool]| {
+            let s = summarize_free_file_transfer(flags.iter().copied());
+            (s.shared, s.enabled)
+        };
+        assert_eq!(sum(&[]), (0, 0));
+        assert_eq!(sum(&[false, true, false]), (3, 1));
+    }
 
     const OP: &str = "0123456789abcdef0123456789abcdef";
 

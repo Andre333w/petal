@@ -39,8 +39,8 @@ you self-host, it is you.
   clipboard can list them; their contents are sent only when you paste them
   locally and the sharer approves that paste once. Nothing is sent when the
   sharer pastes inside the same window. A sharer on Windows can turn these
-  approvals off for one share ("Free file transfer" in the share options
-  menu, off by default); files then move both ways without asking until it is
+  approvals off for one share ("Free file transfer", off by default and shown
+  in amber while on); files then move both ways without asking until it is
   turned off or the share ends. File names, paths and contents are
   never logged or sent to Petal's telemetry.
 - **Encryption:** encrypted in transit (DTLS-SRTP). **Not end-to-end encrypted**

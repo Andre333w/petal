@@ -1243,8 +1243,10 @@ Folders are not offered yet. The text clipboard contract is unchanged.
 
 Free file transfer (feature 4b, Windows hosts): the sharer can turn the
 `fileDrop` and `filePull` questions off for one live share, locally
-(`set_share_free_file_transfer` / `share_free_file_transfer`, share options
-menu; off for every new share). The host then approves at once, through the
+(`set_share_free_file_transfer`, `set_region_free_file_transfer` and
+`set_all_shares_free_file_transfer` change the one per-share flag; every change
+emits the local `share-free-file-transfer-changed` event `{windowId, enabled}`;
+off for every new share). The host then approves at once, through the
 same path as a click on Allow. The wire format and every other check are
 unchanged, and the controller is not told which way an answer was given.
 

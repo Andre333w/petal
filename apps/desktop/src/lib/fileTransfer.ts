@@ -61,3 +61,20 @@ export function formatFileSize(bytes: number): string {
   }
   return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
 }
+
+/** Free file transfer over our own shares, as one control shows it. */
+export interface FreeTransferCount {
+  shared: number;
+  enabled: number;
+}
+
+/** What a click asks for. While any share is on, the click is the way out. */
+export function freeTransferNextEnabled(summary: FreeTransferCount): boolean {
+  return summary.enabled === 0;
+}
+
+export function freeTransferLabel({ shared, enabled }: FreeTransferCount): string {
+  if (enabled === 0) return 'Free file transfer is off: you approve every file. Click to turn on.';
+  const where = shared > 1 ? ` for ${enabled} of ${shared} shares` : '';
+  return `Free file transfer is on${where}: files move without asking you. Click to turn off.`;
+}

@@ -136,6 +136,7 @@ test('Petal View and hover wire contracts are registered on both native handlers
     ['syncRegionWindowFrame', 'sync_region_window_frame'],
     ['regionViewOptionsState', 'region_view_options_state'],
     ['setRegionShareAudio', 'set_region_share_audio'],
+    ['setRegionFreeFileTransfer', 'set_region_free_file_transfer'],
     ['setRegionSharePriority', 'set_region_share_priority'],
     ['setRegionDrawActive', 'set_region_draw_active'],
     ['regionAiChatStart', 'region_ai_chat_start'],
@@ -148,6 +149,7 @@ test('Petal View and hover wire contracts are registered on both native handlers
     'syncRegionWindowFrame',
     'regionViewOptionsState',
     'setRegionShareAudio',
+    'setRegionFreeFileTransfer',
     'setRegionSharePriority',
     'setRegionDrawActive',
     'regionAiChatStart',
@@ -235,7 +237,7 @@ test('Petal View offers Windows capture choices in place of priority, with the s
     route,
     /isWindows\(\)\s*\?\s*await invoke<ShareCaptureOptions>\(COMMANDS\.regionShareCaptureOptions,/
   );
-  assert.match(route, /shareAudioAvailable,\s*windowsCapture,\s*liveAction,\s*liveSlateRemainingS\s*\)/);
+  assert.match(route, /shareAudioAvailable,\s*windowsCapture,\s*liveAction,\s*liveSlateRemainingS,\s*freeFileTransfer\s*\)/);
   assert.match(ipc, /regionShareCaptureOptions: 'region_share_capture_options'/);
   assert.match(ipc, /setRegionShareFps: 'set_region_share_fps'/);
   assert.match(ipc, /setRegionShareCursorInVideo: 'set_region_share_cursor_in_video'/);

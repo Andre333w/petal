@@ -34,6 +34,11 @@ use crate::transport::publisher::RoomConnection;
 
 use crate::remote_control_core::*;
 use crate::remote_control_redundant::{self as redundant, InputBundle, SequencerOutput};
+
+// Dropping files onto a remote share (file transfer, stage 1). A child module
+// so it reuses the grant checks below; see its header for the wire protocol.
+#[path = "remote_control_file_drop.rs"]
+pub mod file_drop;
 struct MacPlatformControl;
 
 impl PlatformControl for MacPlatformControl {
@@ -1477,6 +1482,7 @@ fn clear_all_control_caches_with(tap: &dyn input::SessionTapBackend) {
 }
 
 fn clear_all_control_state() {
+    file_drop::clear_all();
     remote_clipboard::clear_pending_copy();
     remote_clipboard::clear_copy_operations();
     remote_clipboard::clear_paste_operations();
@@ -2179,6 +2185,7 @@ fn revoke_controller_input_authority(controller_id: &str, reason: &'static str) 
 }
 
 pub(crate) fn revoke_controller(app: &AppHandle, controller_id: &str, reason: &'static str) {
+    file_drop::clear_for_sender(controller_id);
     remote_clipboard::clear_pending_copy_for_owner(controller_id);
     remote_clipboard::clear_copy_operations_for_sender(controller_id);
     remote_clipboard::clear_paste_operations_for_sender(controller_id);
@@ -2691,6 +2698,8 @@ pub(crate) const CONSENT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) enum ControlConsentPromptKind {
     Control,
     FullControlEscalation,
+    /// One prompt for a whole batch of files dropped by a controller.
+    FileDrop,
 }
 
 /// `control-consent-requested` event payload (mirrors
@@ -2707,6 +2716,12 @@ pub(crate) struct ControlConsentRequestedPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_title: Option<String>,
     pub timeout_ms: u64,
+    /// FileDrop only: the batch id the answer refers to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    /// FileDrop only: names and sizes, shown to the sharer, never logged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<crate::remote_file_transfer::DropFile>>,
 }
 
 #[cfg(target_os = "windows")]
@@ -2905,6 +2920,8 @@ fn park_consent_request(
         controller_name: controller_display_name(state, &controller_id),
         window_title: state.active_share_source_title(window_id),
         timeout_ms: CONSENT_TIMEOUT.as_millis() as u64,
+        operation_id: None,
+        files: None,
     };
     let _ = app.emit("control-consent-requested", payload);
     let app_for_timer = app.clone();
@@ -5226,6 +5243,8 @@ fn handle_message(
                             controller_name: controller_display_name(state, &message.controller_id),
                             window_title: state.active_share_source_title(message.window_id),
                             timeout_ms: ESCALATION_TIMEOUT.as_millis() as u64,
+                            operation_id: None,
+                            files: None,
                         };
                         let _ = app.emit("control-consent-requested", payload);
                         let controller_id = message.controller_id.clone();
@@ -6152,6 +6171,18 @@ pub fn start_receiver_for_room(
                     topic,
                     participant_identity,
                 } => {
+                    if topic == crate::remote_file_transfer::REMOTE_FILE_TRANSFER_TOPIC {
+                        if let Some(reader) = reader.take_if(|info| file_drop::stream_meta(info).is_some()) {
+                            file_drop::on_stream_opened(
+                                &app,
+                                &local_identity,
+                                participant_identity.to_string(),
+                                reader,
+                                generation.clone(),
+                            );
+                        }
+                        continue;
+                    }
                     if topic != remote_clipboard::REMOTE_CLIPBOARD_TEXT_TOPIC {
                         continue;
                     }
@@ -6244,6 +6275,7 @@ pub fn start_receiver_for_room(
             }
         }
         if generation.is_current() {
+            file_drop::clear_all();
             remote_clipboard::clear_pending_copy();
             remote_clipboard::clear_copy_operations();
             remote_clipboard::clear_paste_operations();
@@ -23113,6 +23145,8 @@ mod tests {
         remote_control: String,
         #[serde(rename = "remoteClipboardText")]
         remote_clipboard_text: String,
+        #[serde(rename = "remoteFileTransfer")]
+        remote_file_transfer: String,
     }
 
     fn contract_fixture() -> ContractFixture {
@@ -23926,6 +23960,10 @@ mod tests {
             remote_clipboard::REMOTE_CLIPBOARD_TEXT_TOPIC,
             fixture.topics.remote_clipboard_text
         );
+        assert_eq!(
+            crate::remote_file_transfer::REMOTE_FILE_TRANSFER_TOPIC,
+            fixture.topics.remote_file_transfer
+        );
         assert_eq!(fixture.remote_clipboard_messages.len(), 2);
         for entry in &fixture.remote_clipboard_messages {
             let object = entry
@@ -24707,6 +24745,24 @@ mod tests {
                 "clipboardTextStream",
                 "reliable",
                 "targetParticipant",
+                "authenticatedRemoteControlGrant",
+            ),
+            (
+                "fileDropRequest",
+                "reliable",
+                "host",
+                "authenticatedRemoteControlGrant",
+            ),
+            (
+                "fileDropAnswer",
+                "reliable",
+                "controller",
+                "authenticatedHost",
+            ),
+            (
+                "fileDropStream",
+                "reliable",
+                "host",
                 "authenticatedRemoteControlGrant",
             ),
             (

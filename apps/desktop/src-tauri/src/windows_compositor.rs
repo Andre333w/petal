@@ -2536,6 +2536,30 @@ fn create_pointer_overlay(app: &tauri::AppHandle, key: &WindowKey) {
 /// active so its bezel + resize-handle zones keep working (mirrors macOS).
 /// Z-order is pinned above the remote window by the same
 /// `sync_pointer_overlay` pass, so it is occluded with the window.
+/// Event the control route listens to for files dropped on its overlay.
+pub(crate) const REMOTE_FILE_DROP_EVENT: &str = "remote-file-drop";
+
+/// File transfer (stage 1): an OLE drop of files on a remote window lands on
+/// the control overlay (the click-through pointer overlay above it passes it
+/// through; verified live on Windows). Forward the local paths to that
+/// overlay's own route, which holds the grant token and asks the host. Logs
+/// the count only, never names or paths.
+fn forward_file_drops(overlay: &tauri::WebviewWindow) {
+    use tauri::Emitter;
+    let target = overlay.label().to_string();
+    let app = overlay.app_handle().clone();
+    let _ = overlay.on_window_event(move |event| {
+        if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+            log::info!("file-transfer: {} file(s) dropped on a remote window", paths.len());
+            let _ = app.emit_to(
+                tauri::EventTarget::webview_window(&target),
+                REMOTE_FILE_DROP_EVENT,
+                paths.clone(),
+            );
+        }
+    });
+}
+
 fn create_control_overlay(app: &tauri::AppHandle, key: &WindowKey) {
     let label = control_overlay_label(key);
     if app.get_webview_window(&label).is_some() {
@@ -2560,6 +2584,7 @@ fn create_control_overlay(app: &tauri::AppHandle, key: &WindowKey) {
         .build_petal()
     {
         Ok(overlay) => {
+            forward_file_drops(&overlay);
             // Cursor-interactive always (resize handles + #678 raise), unlike
             // the click-through pointer overlay above it.
             if let Ok(hwnd) = overlay.hwnd() {

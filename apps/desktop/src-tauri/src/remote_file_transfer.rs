@@ -115,10 +115,35 @@ pub(crate) fn operation_id_is_valid(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-const WINDOWS_RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+/// Device names Windows reserves in any folder, with or without an extension
+/// (Microsoft "Naming Files, Paths, and Namespaces"): the classic set, the
+/// digit 0 and the superscript digits ¹ ² ³ that Windows also treats as
+/// digits, and the console names CONIN$ / CONOUT$ (and the legacy CLOCK$).
+const WINDOWS_RESERVED: [&str; 33] = [
+    "CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+    "COM8", "COM9", "COM\u{b9}", "COM\u{b2}", "COM\u{b3}", "LPT0", "LPT1", "LPT2", "LPT3",
+    "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT\u{b9}", "LPT\u{b2}", "LPT\u{b3}",
+    "CONIN$", "CONOUT$", "CLOCK$",
 ];
+
+/// Invisible formatting characters that can make a name read as something it
+/// is not in the sharer's prompt or in Explorer ("faktura\u{202e}gpj.exe" shows
+/// as "fakturaexe.jpg"): bidirectional embeddings, overrides, isolates and
+/// marks, zero-width characters and other Unicode format controls.
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
 
 /// Accept a name from the remote peer as a single plain path component, or
 /// reject it with a reason. Never rewrites the name: a renamed file would be a
@@ -131,7 +156,10 @@ pub(crate) fn validate_remote_file_name(name: &str) -> Result<&str, FileTransfer
     if name.len() > MAX_FILE_NAME_BYTES {
         return Err(FileTransferError::NameTooLong);
     }
-    if name.chars().any(char::is_control) {
+    if name
+        .chars()
+        .any(|c| c.is_control() || is_invisible_format_char(c))
+    {
         return Err(FileTransferError::NameHasControlCharacter);
     }
     // ':' also covers drive prefixes and NTFS alternate data streams.
@@ -415,6 +443,11 @@ mod tests {
             "a",
             "archiwum.tar.gz",
             "Ünïcødé ✓.txt",
+            "COM10.txt",
+            "LPT.txt",
+            "CONSOLE.md",
+            "مرحبا.txt",
+            "שלום.txt",
         ] {
             assert_eq!(validate_remote_file_name(name), Ok(name), "{name}");
         }
@@ -441,6 +474,18 @@ mod tests {
             ("plik ", NameHasTrailingDotOrSpace),
             (" plik", NameHasTrailingDotOrSpace),
             ("wild*card", NameHasSeparator),
+            ("faktura\u{202e}gpj.exe", NameHasControlCharacter),
+            ("a\u{200b}b.txt", NameHasControlCharacter),
+            ("\u{2067}x\u{2069}.txt", NameHasControlCharacter),
+            ("a\u{200f}.txt", NameHasControlCharacter),
+            ("\u{feff}bom.txt", NameHasControlCharacter),
+            ("COM\u{b9}.txt", NameReservedOnWindows),
+            ("lpt\u{b3}", NameReservedOnWindows),
+            ("COM0.log", NameReservedOnWindows),
+            ("LPT0", NameReservedOnWindows),
+            ("CONIN$", NameReservedOnWindows),
+            ("conout$.txt", NameReservedOnWindows),
+            ("CLOCK$", NameReservedOnWindows),
         ];
         for (name, want) in cases {
             assert_eq!(validate_remote_file_name(name), Err(*want), "{name:?}");

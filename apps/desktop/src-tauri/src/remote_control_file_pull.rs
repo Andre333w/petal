@@ -229,7 +229,9 @@ pub(crate) fn host_offer_pull(
     );
     if let Some(old) = replaced {
         // A question still open for the older offer is moot.
-        file_drop::pending().lock_unpoisoned().remove(&old);
+        file_drop::pending()
+            .lock_unpoisoned()
+            .retain(|_, p| !(p.sender == controller_id && p.peer_operation_id == old));
     }
     log::info!(
         "file-transfer: kept an offer of {} file(s) from window {window_id}; manifest sent, nobody asked yet",
@@ -388,11 +390,15 @@ fn ask_consent(
     operation_id: &str,
     files: Vec<DropFile>,
 ) {
+    let Some(consent_id) = file_drop::new_consent_id() else {
+        return;
+    };
     let now = Instant::now();
     file_drop::pending().lock_unpoisoned().insert(
-        operation_id.to_string(),
+        consent_id.clone(),
         PendingDrop {
             sender: controller_id.to_string(),
+            peer_operation_id: operation_id.to_string(),
             window_id,
             grant_token: grant_token.to_string(),
             files: files.clone(),
@@ -410,7 +416,7 @@ fn ask_consent(
         host_offers()
             .lock_unpoisoned()
             .answer_without_question(operation_id);
-        file_drop::approve_without_question(app, operation_id.to_string());
+        file_drop::approve_without_question(app, consent_id);
         return;
     }
     log::info!(
@@ -424,21 +430,20 @@ fn ask_consent(
         controller_name: controller_display_name(state, controller_id),
         window_title: state.active_share_source_title(window_id),
         timeout_ms: CONSENT_TIMEOUT.as_millis() as u64,
-        operation_id: Some(operation_id.to_string()),
+        operation_id: Some(consent_id.clone()),
         files: Some(files),
         destination: None,
     };
     let _ = app.emit("control-consent-requested", payload);
     let app = app.clone();
-    let operation_id = operation_id.to_string();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(CONSENT_TIMEOUT).await;
         if file_drop::pending()
             .lock_unpoisoned()
-            .get(&operation_id)
+            .get(&consent_id)
             .is_some()
         {
-            file_drop::answer_file_drop_inner(&app, &operation_id, false, "consent-timed-out")
+            file_drop::answer_file_drop_inner(&app, &consent_id, false, "consent-timed-out")
                 .await;
         }
     });
@@ -575,7 +580,7 @@ pub(super) fn host_on_revoke(sender: &str, body: &[u8]) {
     {
         file_drop::pending()
             .lock_unpoisoned()
-            .remove(&revoke.operation_id);
+            .retain(|_, p| !(p.sender == sender && p.peer_operation_id == revoke.operation_id));
         log::info!("file-transfer: offer revoked by its controller");
     }
 }

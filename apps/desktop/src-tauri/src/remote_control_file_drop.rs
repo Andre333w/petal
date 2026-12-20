@@ -97,6 +97,10 @@ pub(super) enum PendingKind {
 #[derive(Debug)]
 pub(super) struct PendingDrop {
     pub(super) sender: String,
+    /// The batch id the controller chose (its request, or its Copy for a
+    /// pull). The map key is a consent id the HOST picks, so a controller can
+    /// never make one prompt's answer land on another question.
+    pub(super) peer_operation_id: String,
     pub(super) window_id: u32,
     pub(super) grant_token: String,
     pub(super) files: Vec<DropFile>,
@@ -136,8 +140,11 @@ pub(super) fn pending() -> &'static Mutex<HashMap<String, PendingDrop>> {
     static M: OnceLock<Mutex<HashMap<String, PendingDrop>>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
-fn accepted() -> &'static Mutex<HashMap<String, AcceptedDrop>> {
-    static M: OnceLock<Mutex<HashMap<String, AcceptedDrop>>> = OnceLock::new();
+/// Accepted batches by (controller, its batch id): ids are only unique per controller.
+type AcceptedKey = (String, String);
+
+fn accepted() -> &'static Mutex<HashMap<AcceptedKey, AcceptedDrop>> {
+    static M: OnceLock<Mutex<HashMap<AcceptedKey, AcceptedDrop>>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
 fn outgoing() -> &'static Mutex<HashMap<String, OutgoingDrop>> {
@@ -528,12 +535,19 @@ fn host_on_request(
         "file-transfer: drop target for window {window_id}: {}",
         destination.source_code()
     );
+    let Some(consent_id) = new_consent_id() else {
+        return;
+    };
     let now = Instant::now();
     {
         let mut map = pending().lock_unpoisoned();
         map.retain(|_, p| p.deadline > now);
-        if map.contains_key(&operation_id)
-            || accepted().lock_unpoisoned().contains_key(&operation_id)
+        if map
+            .values()
+            .any(|p| p.sender == sender && p.peer_operation_id == operation_id)
+            || accepted()
+                .lock_unpoisoned()
+                .contains_key(&(sender.to_string(), operation_id.clone()))
         {
             return;
         }
@@ -543,9 +557,10 @@ fn host_on_request(
             return;
         }
         map.insert(
-            operation_id.clone(),
+            consent_id.clone(),
             PendingDrop {
                 sender: sender.to_string(),
+                peer_operation_id: operation_id.clone(),
                 window_id,
                 grant_token,
                 files: request.files.clone(),
@@ -560,7 +575,7 @@ fn host_on_request(
             "file-transfer: drop request ({} file(s)) for window {window_id}; free transfer is on, not asking",
             request.files.len()
         );
-        approve_without_question(app, operation_id);
+        approve_without_question(app, consent_id);
         return;
     }
     log::info!(
@@ -574,7 +589,7 @@ fn host_on_request(
         controller_name: controller_display_name(state, sender),
         window_title: state.active_share_source_title(window_id),
         timeout_ms: CONSENT_TIMEOUT.as_millis() as u64,
-        operation_id: Some(operation_id.clone()),
+        operation_id: Some(consent_id.clone()),
         files: Some(request.files),
         destination: destination_display(app, &destination),
     };
@@ -582,8 +597,8 @@ fn host_on_request(
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(CONSENT_TIMEOUT).await;
-        if pending().lock_unpoisoned().get(&operation_id).is_some() {
-            answer_file_drop_inner(&app, &operation_id, false, "consent-timed-out").await;
+        if pending().lock_unpoisoned().get(&consent_id).is_some() {
+            answer_file_drop_inner(&app, &consent_id, false, "consent-timed-out").await;
         }
     });
 }
@@ -602,11 +617,16 @@ pub(super) fn skips_question(_state: &SessionState, _window_id: u32) -> bool {
 
 /// Answer a pending request as if the sharer had clicked Allow. Goes through
 /// the same path, so the grant and the destination are checked again.
-pub(super) fn approve_without_question(app: &AppHandle, operation_id: String) {
+pub(super) fn approve_without_question(app: &AppHandle, consent_id: String) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        answer_file_drop_inner(&app, &operation_id, true, "consent-denied").await;
+        answer_file_drop_inner(&app, &consent_id, true, "consent-denied").await;
     });
+}
+
+/// A fresh consent id: the key of one open question, picked here, never by a peer.
+pub(super) fn new_consent_id() -> Option<String> {
+    new_operation_id().ok()
 }
 
 /// Is free file transfer on for this share? (The sharer's share menu.)
@@ -832,13 +852,15 @@ fn downloads_petal_dir(app: &AppHandle) -> Option<PathBuf> {
 
 pub(super) async fn answer_file_drop_inner(
     app: &AppHandle,
-    operation_id: &str,
+    consent_id: &str,
     approve: bool,
     deny_reason: &'static str,
 ) -> bool {
-    let Some(request) = pending().lock_unpoisoned().remove(operation_id) else {
+    let Some(request) = pending().lock_unpoisoned().remove(consent_id) else {
         return false;
     };
+    // From here on the batch is named by the controller's own id.
+    let operation_id = request.peer_operation_id.as_str();
     let status = |status: &'static str, reason: Option<&'static str>| FileDropStatus {
         role: "host",
         window_id: request.window_id,
@@ -915,7 +937,7 @@ pub(super) async fn answer_file_drop_inner(
     };
     let count = request.files.len();
     accepted().lock_unpoisoned().insert(
-        operation_id.to_string(),
+        (request.sender.clone(), operation_id.to_string()),
         AcceptedDrop {
             sender: request.sender.clone(),
             window_id: request.window_id,
@@ -948,7 +970,7 @@ fn claim_file(
     let mut map = accepted().lock_unpoisoned();
     map.retain(|_, a| a.expires > now);
     let batch = map
-        .get_mut(operation_id)
+        .get_mut(&(sender.to_string(), operation_id.to_string()))
         .ok_or(FileTransferError::UnknownFile)?;
     if batch.sender != sender || batch.grant_token != grant_token {
         return Err(FileTransferError::UnknownFile);
@@ -969,9 +991,15 @@ fn claim_file(
 }
 
 /// Mark slot done; returns (saved, total, finished) for the batch.
-fn finish_file(operation_id: &str, index: usize, saved: bool) -> Option<(usize, usize, bool)> {
+fn finish_file(
+    sender: &str,
+    operation_id: &str,
+    index: usize,
+    saved: bool,
+) -> Option<(usize, usize, bool)> {
+    let key = (sender.to_string(), operation_id.to_string());
     let mut map = accepted().lock_unpoisoned();
-    let batch = map.get_mut(operation_id)?;
+    let batch = map.get_mut(&key)?;
     batch.progress[index] = Some(true);
     if saved {
         batch.saved += 1;
@@ -979,7 +1007,7 @@ fn finish_file(operation_id: &str, index: usize, saved: bool) -> Option<(usize, 
     let done = batch.progress.iter().all(|p| *p == Some(true));
     let result = (batch.saved, batch.files.len(), done);
     if done {
-        map.remove(operation_id);
+        map.remove(&key);
     }
     Some(result)
 }
@@ -1059,7 +1087,7 @@ async fn on_file(
         &grant_token,
     );
     if !generation.is_current() || !still_valid {
-        let _ = finish_file(&operation_id, index, false);
+        let _ = finish_file(sender, &operation_id, index, false);
         log::info!("file-transfer: dropped incoming file stream: not-authorized");
         return;
     }
@@ -1104,7 +1132,7 @@ async fn on_file(
             error.code()
         );
     }
-    if let Some((saved_count, total, done)) = finish_file(&operation_id, index, saved) {
+    if let Some((saved_count, total, done)) = finish_file(sender, &operation_id, index, saved) {
         if done {
             log::info!("file-transfer: batch for window {window_id} finished, {saved_count}/{total} file(s) saved");
             emit_status(
@@ -1646,7 +1674,7 @@ mod tests {
     fn accepted_batch_slots_are_claimed_once_by_the_right_sender() {
         let op = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         accepted().lock_unpoisoned().insert(
-            op.to_string(),
+            ("viewer".to_string(), op.to_string()),
             AcceptedDrop {
                 sender: "viewer".into(),
                 window_id: 1,
@@ -1692,13 +1720,48 @@ mod tests {
             Err(FileTransferError::UnknownFile),
             "replay"
         );
-        assert_eq!(finish_file(op, 0, true), Some((1, 2, false)));
+        assert_eq!(finish_file("viewer", op, 0, true), Some((1, 2, false)));
         assert!(claim_file(op, "viewer", 1, "t", 4).is_ok());
-        assert_eq!(finish_file(op, 1, false), Some((1, 2, true)));
+        assert_eq!(finish_file("viewer", op, 1, false), Some((1, 2, true)));
         assert!(
-            accepted().lock_unpoisoned().get(op).is_none(),
+            accepted()
+                .lock_unpoisoned()
+                .get(&("viewer".to_string(), op.to_string()))
+                .is_none(),
             "finished batch is forgotten"
         );
+    }
+
+    #[test]
+    fn a_question_is_keyed_by_a_host_consent_id_not_the_peer_batch_id() {
+        // A drop and a pull that reuse one batch id are two questions; the
+        // answer to one consent id can never reach the other.
+        let peer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let park = |kind| {
+            let id = new_consent_id().unwrap();
+            pending().lock_unpoisoned().insert(
+                id.clone(),
+                PendingDrop {
+                    sender: "c".into(),
+                    peer_operation_id: peer.into(),
+                    window_id: 1,
+                    grant_token: "t".into(),
+                    files: Vec::new(),
+                    deadline: Instant::now() + CONSENT_TIMEOUT,
+                    kind,
+                    destination: DropDestination::Downloads,
+                },
+            );
+            id
+        };
+        let drop_id = park(PendingKind::Drop);
+        let pull_id = park(PendingKind::Pull);
+        assert_ne!(drop_id, pull_id);
+        assert_ne!(drop_id, peer);
+        let removed = pending().lock_unpoisoned().remove(&drop_id).unwrap();
+        assert!(matches!(removed.kind, PendingKind::Drop));
+        let left = pending().lock_unpoisoned().remove(&pull_id).unwrap();
+        assert!(matches!(left.kind, PendingKind::Pull), "the pull question is untouched");
     }
 
     #[test]

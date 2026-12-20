@@ -205,6 +205,9 @@ enabled*.
   (`remote_file_transfer.rs`: single plain component, no separators, `..`,
   `:`/ADS, control characters, reserved device names; never rewritten) and
   every stream delivers exactly its declared size within the count/size caps.
+  Each open question is keyed by a consent id the host picks; a controller's
+  own batch id only names its batch, so it cannot steer one prompt's answer
+  onto another question (a drop and a pull that reuse an id stay separate).
   The host writes through a temporary file and a no-overwrite link, so a drop
   can never replace an existing file. By default that is `Downloads/Petal`;
   on Windows the controller's drop point may instead pick the Explorer folder

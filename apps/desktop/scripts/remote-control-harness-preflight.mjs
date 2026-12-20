@@ -109,6 +109,26 @@ assertDeepEqual(
   'remote clipboard stream topic'
 );
 assertDeepEqual(
+  fixture.topics.remoteFileTransfer,
+  'petal.remote-control.file-transfer',
+  'remote file-transfer stream topic'
+);
+assertDeepEqual(
+  [
+    fixture.remoteFileDropRequest?.topic,
+    fixture.remoteFileDropRequest?.optionalFields,
+    fixture.remoteFileDropRequest?.pointRange,
+    fixture.remoteFileDropRequest?.vectors?.map((vector) => [vector.name, vector.valid])
+  ],
+  [
+    'petal.remote-control.file-transfer',
+    ['point'],
+    { min: 0, max: 1 },
+    [['without-point', true], ['with-point', true], ['point-outside-the-video', false]]
+  ],
+  'remote file-drop request contract'
+);
+assertDeepEqual(
   fixture.remoteClipboardStreams,
   {
     topic: 'petal.remote-control.clipboard-text',

@@ -442,6 +442,18 @@ impl ClipboardBackend for SystemClipboardBackend {
     }
 }
 
+/// Feature 2 (file pull): the plain file list (CF_HDROP) on the clipboard,
+/// as local paths. Read only after a controller's Copy, on the host; the
+/// paths are never logged or sent (only names and sizes, after consent).
+#[cfg(target_os = "windows")]
+pub(crate) fn read_file_list() -> Option<Vec<std::path::PathBuf>> {
+    use clipboard_win::Getter;
+    let _clipboard = clipboard_win::Clipboard::new_attempts(CLIPBOARD_OPEN_ATTEMPTS).ok()?;
+    let mut files: Vec<String> = Vec::new();
+    clipboard_win::formats::FileList.read_clipboard(&mut files).ok()?;
+    (!files.is_empty()).then(|| files.into_iter().map(std::path::PathBuf::from).collect())
+}
+
 #[cfg(target_os = "windows")]
 fn windows_file_format_available() -> bool {
     use clipboard_win::formats::CF_HDROP;

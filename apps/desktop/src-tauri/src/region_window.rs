@@ -594,6 +594,8 @@ pub(crate) struct RegionViewOptionsState {
     pub audio_enabled: bool,
     pub audio_available: bool,
     pub audio_error: Option<String>,
+    /// Free file transfer of this share; None where the host has no such mode.
+    pub free_file_transfer: Option<bool>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -642,6 +644,10 @@ fn region_view_options_for_token(
         audio_enabled: audio.enabled,
         audio_available: audio.available,
         audio_error: audio.error,
+        #[cfg(target_os = "windows")]
+        free_file_transfer: Some(state.share_free_file_transfer(token)),
+        #[cfg(not(target_os = "windows"))]
+        free_file_transfer: None,
     }
 }
 
@@ -836,6 +842,20 @@ pub async fn set_region_share_audio(
     let token = ensure_region_token(&app, &window_label)?;
     crate::session::set_share_audio_enabled_for_state(&app, &state, token, enabled).await?;
     emit_region_view_options_changed(&app, &state, token);
+    Ok(region_view_options_for_token(&state, token))
+}
+
+/// Turn free file transfer on or off for the share this selector label
+/// currently names. Same state as the hover tab and the meeting window.
+#[tauri::command]
+pub async fn set_region_free_file_transfer(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::session::SessionState>,
+    window_label: String,
+    enabled: bool,
+) -> Result<RegionViewOptionsState, String> {
+    let token = ensure_region_token(&app, &window_label)?;
+    crate::remote_control::file_drop::apply_free_file_transfer(&app, &state, token, enabled);
     Ok(region_view_options_for_token(&state, token))
 }
 

@@ -102,7 +102,11 @@ pub(crate) fn file_group_descriptor(files: &[DropFile]) -> Result<Vec<u8>, FileT
 pub(crate) enum Consent {
     NotAsked,
     Asked,
+    /// Free file transfer answered the question instead of the sharer.
+    AskedWithoutQuestion,
     Granted,
+    /// Granted by free file transfer: valid only while that mode stays on.
+    GrantedWithoutQuestion,
     Denied,
 }
 
@@ -181,11 +185,11 @@ impl HostOffers {
         };
         match offer.consent {
             Consent::Denied => FetchDecision::Refuse("consent-denied"),
-            Consent::Granted => FetchDecision::Send {
+            Consent::Granted | Consent::GrantedWithoutQuestion => FetchDecision::Send {
                 path: path.clone(),
                 size: file.size,
             },
-            Consent::Asked => {
+            Consent::Asked | Consent::AskedWithoutQuestion => {
                 if !offer.waiting.contains(&index) {
                     offer.waiting.push(index);
                 }
@@ -210,11 +214,36 @@ impl HostOffers {
         else {
             return Vec::new();
         };
-        offer.consent = Consent::Granted;
+        offer.consent = match offer.consent {
+            Consent::AskedWithoutQuestion => Consent::GrantedWithoutQuestion,
+            _ => Consent::Granted,
+        };
         std::mem::take(&mut offer.waiting)
             .into_iter()
             .filter_map(|i| Some((i, offer.paths.get(i)?.clone(), offer.files.get(i)?.size)))
             .collect()
+    }
+
+    /// Free file transfer answers the open question of this offer.
+    pub(crate) fn answer_without_question(&mut self, operation_id: &str) {
+        if let Some(offer) = self
+            .by_controller
+            .values_mut()
+            .find(|o| o.operation_id == operation_id && o.consent == Consent::Asked)
+        {
+            offer.consent = Consent::AskedWithoutQuestion;
+        }
+    }
+
+    /// Free file transfer is off for this offer's share: a consent it gave
+    /// without asking ends, so the next read asks the sharer. A consent the
+    /// sharer gave by clicking stays.
+    pub(crate) fn end_consent_without_question(&mut self, operation_id: &str) {
+        if let Some(offer) = self.by_controller.values_mut().find(|o| {
+            o.operation_id == operation_id && o.consent == Consent::GrantedWithoutQuestion
+        }) {
+            offer.consent = Consent::NotAsked;
+        }
     }
 
     /// The user refused or the question timed out: final for this offer.
@@ -679,6 +708,37 @@ mod tests {
             },
             "no second question after consent"
         );
+    }
+
+    #[test]
+    fn a_consent_from_free_transfer_ends_with_the_mode_but_a_click_stays() {
+        let now = Instant::now();
+        let mut offers = HostOffers::default();
+        offers.insert(host_offer("c", OP, now), now);
+        assert!(matches!(
+            offers.fetch(OP, "c", 7, "tok", 0, now),
+            FetchDecision::AskConsent { .. }
+        ));
+        offers.answer_without_question(OP);
+        assert_eq!(offers.grant(OP).len(), 1);
+        assert!(matches!(
+            offers.fetch(OP, "c", 7, "tok", 1, now),
+            FetchDecision::Send { .. }
+        ), "still on: no question");
+        // The sharer turned free transfer off: the next read asks again.
+        offers.end_consent_without_question(OP);
+        assert_eq!(
+            offers.fetch(OP, "c", 7, "tok", 1, now),
+            FetchDecision::AskConsent {
+                files: vec![file("a.txt", 3), file("b.txt", 4)]
+            }
+        );
+        assert_eq!(offers.grant(OP).len(), 1, "a click grants for good");
+        offers.end_consent_without_question(OP);
+        assert!(matches!(
+            offers.fetch(OP, "c", 7, "tok", 0, now),
+            FetchDecision::Send { .. }
+        ));
     }
 
     #[test]

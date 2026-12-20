@@ -254,7 +254,9 @@ enabled*.
   placement are checked exactly as before. What it gives up is the human
   check: whoever holds the grant on that share can add files to, and take
   files from, the places the share reaches without the sharer being asked.
-  Turning it off affects the next request; a batch already approved finishes.
+  Turning it off affects the next request; a batch already approved finishes,
+  and a copied-files offer it let through without asking asks the sharer again
+  at its next paste (a consent the sharer gave by clicking Allow stays).
 
 ## What is NOT enforced (known gaps)
 

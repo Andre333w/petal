@@ -342,14 +342,22 @@ pub(super) fn host_on_fetch(
         refuse("not-authorized");
         return;
     }
-    let decision = host_offers().lock_unpoisoned().fetch(
-        &operation_id,
-        sender,
-        window_id,
-        &grant_token,
-        index,
-        Instant::now(),
-    );
+    let free_now = file_drop::skips_question(state, window_id);
+    let decision = {
+        let mut offers = host_offers().lock_unpoisoned();
+        if !free_now {
+            // Free transfer was turned off: what it let through unasked asks now.
+            offers.end_consent_without_question(&operation_id);
+        }
+        offers.fetch(
+            &operation_id,
+            sender,
+            window_id,
+            &grant_token,
+            index,
+            Instant::now(),
+        )
+    };
     match decision {
         FetchDecision::Send { path, size } => {
             spawn_send(app, sender, &grant_token, &operation_id, index, path, size);
@@ -399,6 +407,9 @@ fn ask_consent(
             "file-transfer: first fetch of an offer of {} file(s) from window {window_id}; free transfer is on, not asking",
             files.len()
         );
+        host_offers()
+            .lock_unpoisoned()
+            .answer_without_question(operation_id);
         file_drop::approve_without_question(app, operation_id.to_string());
         return;
     }

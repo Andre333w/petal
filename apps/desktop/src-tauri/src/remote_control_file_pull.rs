@@ -1,0 +1,914 @@
+//! Pulling files from a remote window (file transfer, feature 2): a lazy
+//! clipboard like RDP's. The rules live in [crate::remote_file_lazy]; this
+//! module is the wiring between them, the room and (on Windows) the
+//! controller's own system clipboard ([crate::windows_file_clipboard]).
+//!
+//! 1. A controller's remote Copy (Ctrl+C) that leaves a plain file list on the
+//!    host clipboard moves NOTHING and asks NOBODY. The host keeps a
+//!    [HostOffer] (local paths, 10 min TTL; one per controller, a newer Copy
+//!    replaces it) and sends the controller only a manifest: `offer`
+//!    (host -> controller, JSON [DropRequest]: names and sizes, the Copy's
+//!    operation id).
+//! 2. The controller accepts an offer only if it matches its own Copy from the
+//!    last 60 s (operation id, host, window, grant token) and its local
+//!    clipboard has not changed since that Copy. It then puts the manifest on
+//!    its system clipboard (Windows). Pasting inside the remote window stays a
+//!    plain local copy on the host: Petal is not involved.
+//! 3. A local paste on the controller reads a file: the first read sends
+//!    `fetch` (controller -> host, JSON [FetchBody]). At the FIRST fetch of an
+//!    offer the host asks its user once, with the whole list (consent kind
+//!    filePull, 30 s, timeout denies); on Allow it streams the fetched files
+//!    as `file` streams, on refusal it answers `answer` with accepted=false.
+//! 4. If the controller's clipboard is taken over, the file clipboard sends
+//!    `revoke` (controller -> host, JSON [RevokeBody]) and the host forgets the
+//!    offer; the TTL, the end of the grant, a newer Copy and leaving the room
+//!    forget it as well.
+//!
+//! Logs and statuses carry counts and closed reason codes only, never names
+//! or paths.
+
+use std::path::PathBuf;
+
+#[cfg(target_os = "windows")]
+use super::file_drop::KIND_FETCH;
+use super::file_drop::{
+    self, DropAnswer, FileDropStatus, PendingDrop, PendingKind, CHUNK_IDLE_TIMEOUT, JSON_MIME,
+    KIND_OFFER, KIND_REVOKE, MAX_CONTROL_BODY_BYTES,
+};
+use super::*;
+use crate::remote_file_lazy::{
+    Consent, ControllerOffers, FetchBody, FetchDecision, HostOffer, HostOffers, RevokeBody, SlotMsg,
+};
+#[cfg(target_os = "windows")]
+use crate::remote_file_lazy::{ControllerOffer, SLOT_QUEUE_CHUNKS};
+use crate::remote_file_transfer::{self as rft, DropFile, DropRequest, IncomingFile};
+
+type SlotTx = tokio::sync::mpsc::Sender<SlotMsg>;
+
+/// How long a controller's Copy may wait for the host's manifest.
+const EXPECTED_PULL_TTL: Duration = Duration::from_secs(60);
+
+fn host_offers() -> &'static Mutex<HostOffers> {
+    static M: OnceLock<Mutex<HostOffers>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HostOffers::default()))
+}
+
+fn controller_offers() -> &'static Mutex<ControllerOffers<SlotTx>> {
+    static M: OnceLock<Mutex<ControllerOffers<SlotTx>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(ControllerOffers::default()))
+}
+
+/// A controller-side Copy that may turn into a manifest from the host.
+#[derive(Debug)]
+struct ExpectedPull {
+    owner: String,
+    window_id: u32,
+    grant_token: String,
+    /// The local clipboard's sequence number at the Copy.
+    local_sequence: u64,
+    deadline: Instant,
+}
+
+fn expected_pulls() -> &'static Mutex<HashMap<String, ExpectedPull>> {
+    static M: OnceLock<Mutex<HashMap<String, ExpectedPull>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Controller side: a remote Copy was just sent; a manifest for it is welcome.
+pub(crate) fn expect_pull(
+    operation_id: &str,
+    owner: &str,
+    window_id: u32,
+    grant_token: &str,
+    local_sequence: u64,
+) {
+    let now = Instant::now();
+    let mut map = expected_pulls().lock_unpoisoned();
+    map.retain(|_, e| e.deadline > now);
+    map.insert(
+        operation_id.to_string(),
+        ExpectedPull {
+            owner: owner.to_string(),
+            window_id,
+            grant_token: grant_token.to_string(),
+            local_sequence,
+            deadline: now + EXPECTED_PULL_TTL,
+        },
+    );
+}
+
+/// Consume the expectation if the offer is the answer to our own recent Copy
+/// and nothing newer reached the local clipboard in between.
+fn take_expected_pull(
+    operation_id: &str,
+    owner: &str,
+    window_id: u32,
+    grant_token: &str,
+    local_sequence_now: u64,
+) -> Result<(), &'static str> {
+    let now = Instant::now();
+    let mut map = expected_pulls().lock_unpoisoned();
+    match map.get(operation_id) {
+        Some(e)
+            if e.deadline > now
+                && e.owner == owner
+                && e.window_id == window_id
+                && e.grant_token == grant_token =>
+        {
+            let newer = e.local_sequence != local_sequence_now;
+            map.remove(operation_id);
+            if newer {
+                Err("clipboard-newer")
+            } else {
+                Ok(())
+            }
+        }
+        _ => Err("unexpected"),
+    }
+}
+
+/// Room left / all grants dropped: forget every offer on both sides.
+pub(crate) fn clear_all() {
+    host_offers().lock_unpoisoned().clear();
+    expected_pulls().lock_unpoisoned().clear();
+    let slots = controller_offers().lock_unpoisoned().clear(None);
+    fail_slots(slots, "offer-expired");
+    #[cfg(target_os = "windows")]
+    crate::windows_file_clipboard::clear(None);
+}
+
+/// A controller lost its grant or left: the host forgets its offer.
+pub(crate) fn clear_for_controller(controller_id: &str) {
+    host_offers()
+        .lock_unpoisoned()
+        .clear_controller(controller_id);
+}
+
+fn fail_slots(slots: Vec<SlotTx>, code: &'static str) {
+    for slot in slots {
+        let _ = slot.try_send(SlotMsg::Failed(code));
+    }
+}
+
+// ------------------------------------------------------------------- host side
+
+/// Host: a controller's Copy left a file list on this host's clipboard. Keep
+/// the offer and tell the controller the manifest. Nobody is asked yet and no
+/// byte leaves. Only plain files are offered (no folders yet). Never logs
+/// names or paths.
+pub(crate) fn host_offer_pull(
+    app: &AppHandle,
+    controller_id: &str,
+    window_id: u32,
+    grant_token: &str,
+    operation_id: &str,
+    paths: Vec<PathBuf>,
+) {
+    let refuse = |reason: &'static str| {
+        log::info!("file-transfer: pull offer for window {window_id} not made: {reason}");
+    };
+    let Some(state) = app.try_state::<SessionState>() else {
+        return;
+    };
+    let state = state.inner();
+    let Some((_, local_identity)) = state.control_channel_snapshot() else {
+        return;
+    };
+    if !file_drop::sender_holds_grant(
+        state,
+        &local_identity,
+        controller_id,
+        window_id,
+        grant_token,
+    ) {
+        refuse("not-authorized");
+        return;
+    }
+    let mut files = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let Ok(meta) = std::fs::metadata(path) else {
+            refuse("unreadable");
+            return;
+        };
+        if !meta.is_file() {
+            refuse("not-a-file");
+            return;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            refuse("name-not-unicode");
+            return;
+        };
+        files.push(DropFile {
+            name: name.to_string(),
+            size: meta.len(),
+        });
+    }
+    let request = DropRequest {
+        operation_id: operation_id.to_string(),
+        files,
+    };
+    if let Err(error) = rft::validate_drop_request(&request) {
+        refuse(error.code());
+        return;
+    }
+    let now = Instant::now();
+    let replaced = host_offers().lock_unpoisoned().insert(
+        HostOffer {
+            operation_id: operation_id.to_string(),
+            controller: controller_id.to_string(),
+            window_id,
+            grant_token: grant_token.to_string(),
+            paths,
+            files: request.files.clone(),
+            created: now,
+            consent: Consent::NotAsked,
+            waiting: Vec::new(),
+        },
+        now,
+    );
+    if let Some(old) = replaced {
+        // A question still open for the older offer is moot.
+        file_drop::pending().lock_unpoisoned().remove(&old);
+    }
+    log::info!(
+        "file-transfer: kept an offer of {} file(s) from window {window_id}; manifest sent, nobody asked yet",
+        request.files.len()
+    );
+    let app = app.clone();
+    let controller_id = controller_id.to_string();
+    let grant_token = grant_token.to_string();
+    tauri::async_runtime::spawn(async move {
+        if let Err(reason) =
+            send_manifest(&app, &controller_id, window_id, &grant_token, &request).await
+        {
+            log::info!("file-transfer: manifest not sent: {reason}");
+            host_offers()
+                .lock_unpoisoned()
+                .revoke(&request.operation_id, &controller_id);
+        }
+    });
+}
+
+async fn send_json_stream(
+    app: &AppHandle,
+    target: &str,
+    kind: &str,
+    window_id: u32,
+    grant_token: &str,
+    body: Vec<u8>,
+) -> Result<(), &'static str> {
+    let state = app.try_state::<SessionState>().ok_or("no-session")?;
+    let (connection, _) = state
+        .inner()
+        .control_channel_snapshot()
+        .ok_or("not-in-room")?;
+    let mut attributes = HashMap::new();
+    attributes.insert("kind".to_string(), kind.to_string());
+    attributes.insert("windowId".to_string(), window_id.to_string());
+    attributes.insert("grantToken".to_string(), grant_token.to_string());
+    let options = livekit::StreamByteOptions {
+        topic: rft::REMOTE_FILE_TRANSFER_TOPIC.to_string(),
+        attributes,
+        destination_identities: vec![livekit::prelude::ParticipantIdentity(target.to_string())],
+        id: None,
+        mime_type: Some(JSON_MIME.to_string()),
+        name: Some(String::new()),
+        total_length: Some(body.len() as u64),
+    };
+    connection
+        .room()
+        .local_participant()
+        .send_bytes(body, options)
+        .await
+        .map(|_| ())
+        .map_err(|_| "stream-open-failed")
+}
+
+async fn send_manifest(
+    app: &AppHandle,
+    controller_id: &str,
+    window_id: u32,
+    grant_token: &str,
+    request: &DropRequest,
+) -> Result<(), &'static str> {
+    let body = serde_json::to_vec(request).map_err(|_| "encode-failed")?;
+    send_json_stream(app, controller_id, KIND_OFFER, window_id, grant_token, body).await
+}
+
+/// Host: the controller reads a file of its offer (a paste). The first fetch
+/// of an offer asks the sharer once; consent covers the whole offer.
+pub(super) fn host_on_fetch(
+    app: &AppHandle,
+    local_identity: &str,
+    sender: &str,
+    window_id: u32,
+    grant_token: String,
+    body: &[u8],
+) {
+    let Some(state) = app.try_state::<SessionState>() else {
+        return;
+    };
+    let state = state.inner();
+    let Ok(fetch) = serde_json::from_slice::<FetchBody>(body) else {
+        log::info!("file-transfer: dropped malformed fetch");
+        return;
+    };
+    if !rft::operation_id_is_valid(&fetch.operation_id) {
+        return;
+    }
+    let FetchBody {
+        operation_id,
+        index,
+    } = fetch;
+    let refuse = |reason: &'static str| {
+        log::info!("file-transfer: fetch for window {window_id} refused: {reason}");
+        let app = app.clone();
+        let sender = sender.to_string();
+        let operation_id = operation_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = file_drop::send_answer_for(
+                &app,
+                &sender,
+                &operation_id,
+                false,
+                Some(reason),
+                Some(index),
+            )
+            .await;
+        });
+    };
+    if !file_drop::sender_holds_grant(state, local_identity, sender, window_id, &grant_token) {
+        refuse("not-authorized");
+        return;
+    }
+    let decision = host_offers().lock_unpoisoned().fetch(
+        &operation_id,
+        sender,
+        window_id,
+        &grant_token,
+        index,
+        Instant::now(),
+    );
+    match decision {
+        FetchDecision::Send { path, size } => {
+            spawn_send(app, sender, &grant_token, &operation_id, index, path, size);
+        }
+        FetchDecision::WaitForConsent => {}
+        FetchDecision::Refuse(reason) => refuse(reason),
+        FetchDecision::AskConsent { files } => {
+            ask_consent(
+                app,
+                state,
+                sender,
+                window_id,
+                &grant_token,
+                &operation_id,
+                files,
+            );
+        }
+    }
+}
+
+/// The one question per offer: "<name> pasted N files from you".
+fn ask_consent(
+    app: &AppHandle,
+    state: &SessionState,
+    controller_id: &str,
+    window_id: u32,
+    grant_token: &str,
+    operation_id: &str,
+    files: Vec<DropFile>,
+) {
+    let now = Instant::now();
+    file_drop::pending().lock_unpoisoned().insert(
+        operation_id.to_string(),
+        PendingDrop {
+            sender: controller_id.to_string(),
+            window_id,
+            grant_token: grant_token.to_string(),
+            files: files.clone(),
+            deadline: now + CONSENT_TIMEOUT,
+            kind: PendingKind::Pull,
+        },
+    );
+    log::info!(
+        "file-transfer: first fetch of an offer of {} file(s) from window {window_id}; asking the sharer",
+        files.len()
+    );
+    let payload = ControlConsentRequestedPayload {
+        kind: ControlConsentPromptKind::FilePull,
+        window_id,
+        controller_id: controller_id.to_string(),
+        controller_name: controller_display_name(state, controller_id),
+        window_title: state.active_share_source_title(window_id),
+        timeout_ms: CONSENT_TIMEOUT.as_millis() as u64,
+        operation_id: Some(operation_id.to_string()),
+        files: Some(files),
+    };
+    let _ = app.emit("control-consent-requested", payload);
+    let app = app.clone();
+    let operation_id = operation_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(CONSENT_TIMEOUT).await;
+        if file_drop::pending()
+            .lock_unpoisoned()
+            .get(&operation_id)
+            .is_some()
+        {
+            file_drop::answer_file_drop_inner(&app, &operation_id, false, "consent-timed-out")
+                .await;
+        }
+    });
+}
+
+fn spawn_send(
+    app: &AppHandle,
+    controller_id: &str,
+    grant_token: &str,
+    operation_id: &str,
+    index: usize,
+    path: PathBuf,
+    size: u64,
+) {
+    let app = app.clone();
+    let controller_id = controller_id.to_string();
+    let grant_token = grant_token.to_string();
+    let operation_id = operation_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        if let Err(reason) = file_drop::send_file_stream(
+            &app,
+            &controller_id,
+            &grant_token,
+            &operation_id,
+            index,
+            &path,
+            size,
+        )
+        .await
+        {
+            log::info!("file-transfer: sending file {index} of an offer failed: {reason}");
+            let _ = file_drop::send_answer_for(
+                &app,
+                &controller_id,
+                &operation_id,
+                false,
+                Some(reason),
+                Some(index),
+            )
+            .await;
+        }
+    });
+}
+
+/// The sharer answered the one question (or it timed out).
+pub(super) async fn host_answer(
+    app: &AppHandle,
+    operation_id: &str,
+    controller_id: String,
+    window_id: u32,
+    grant_token: String,
+    approve: bool,
+    deny_reason: &'static str,
+) -> bool {
+    let status =
+        |status: &'static str, reason: Option<&'static str>, count: usize| FileDropStatus {
+            role: "host",
+            window_id,
+            peer_identity: controller_id.clone(),
+            operation_id: operation_id.to_string(),
+            status,
+            file_count: count,
+            reason,
+        };
+    let deny = |reason: &'static str, app: &AppHandle| {
+        host_offers().lock_unpoisoned().deny(operation_id);
+        log::info!("file-transfer: pull from window {window_id} denied ({reason})");
+        let app = app.clone();
+        let controller_id = controller_id.clone();
+        let operation_id = operation_id.to_string();
+        async move {
+            let _ = file_drop::send_answer_for(
+                &app,
+                &controller_id,
+                &operation_id,
+                false,
+                Some(reason),
+                None,
+            )
+            .await;
+        }
+    };
+    if !approve {
+        deny(deny_reason, app).await;
+        file_drop::emit_status(app, status("denied", Some(deny_reason), 0));
+        return true;
+    }
+    let holds_grant = match app.try_state::<SessionState>() {
+        Some(state) => match state.inner().control_channel_snapshot() {
+            Some((_, local_identity)) => file_drop::sender_holds_grant(
+                state.inner(),
+                &local_identity,
+                &controller_id,
+                window_id,
+                &grant_token,
+            ),
+            None => false,
+        },
+        None => false,
+    };
+    if !holds_grant {
+        deny("not-authorized", app).await;
+        file_drop::emit_status(app, status("failed", Some("not-authorized"), 0));
+        return false;
+    }
+    let sends = host_offers().lock_unpoisoned().grant(operation_id);
+    log::info!(
+        "file-transfer: pull from window {window_id} approved; {} queued file(s) go out now",
+        sends.len()
+    );
+    file_drop::emit_status(app, status("sending", None, sends.len()));
+    for (index, path, size) in sends {
+        spawn_send(
+            app,
+            &controller_id,
+            &grant_token,
+            operation_id,
+            index,
+            path,
+            size,
+        );
+    }
+    true
+}
+
+/// Host: the controller's clipboard no longer holds the offer.
+pub(super) fn host_on_revoke(sender: &str, body: &[u8]) {
+    let Ok(revoke) = serde_json::from_slice::<RevokeBody>(body) else {
+        return;
+    };
+    if host_offers()
+        .lock_unpoisoned()
+        .revoke(&revoke.operation_id, sender)
+    {
+        file_drop::pending()
+            .lock_unpoisoned()
+            .remove(&revoke.operation_id);
+        log::info!("file-transfer: offer revoked by its controller");
+    }
+}
+
+// ------------------------------------------------------------- controller side
+
+/// Controller: the host offers the files our remote Copy selected. Accept only
+/// a manifest matching our own recent Copy with an untouched local clipboard.
+pub(super) async fn viewer_on_offer(
+    app: &AppHandle,
+    sender: &str,
+    window_id: u32,
+    grant_token: String,
+    body: &[u8],
+) {
+    let Ok(request) = serde_json::from_slice::<DropRequest>(body) else {
+        return;
+    };
+    if rft::validate_drop_request(&request).is_err() {
+        log::info!("file-transfer: dropped invalid file offer");
+        return;
+    }
+    let sequence_now = remote_clipboard::system_clipboard()
+        .sequence()
+        .unwrap_or(u64::MAX);
+    if let Err(reason) = take_expected_pull(
+        &request.operation_id,
+        sender,
+        window_id,
+        &grant_token,
+        sequence_now,
+    ) {
+        log::info!("file-transfer: dropped file offer: {reason}");
+        return;
+    }
+    if !remote_window_exists(sender, window_id) {
+        log::info!("file-transfer: dropped file offer: window-closed");
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let count = request.files.len();
+        let dropped = controller_offers().lock_unpoisoned().set(ControllerOffer {
+            operation_id: request.operation_id.clone(),
+            owner: sender.to_string(),
+            window_id,
+            grant_token: grant_token.clone(),
+            files: request.files.clone(),
+            created: Instant::now(),
+        });
+        fail_slots(dropped, "offer-expired");
+        match crate::windows_file_clipboard::publish(
+            app.clone(),
+            request.operation_id.clone(),
+            request.files.clone(),
+        ) {
+            Ok(()) => log::info!(
+                "file-transfer: {count} remote file(s) from window {window_id} are on the local clipboard; nothing transferred yet"
+            ),
+            Err(reason) => {
+                log::info!("file-transfer: file offer not published: {reason}");
+                let _ = controller_offers()
+                    .lock_unpoisoned()
+                    .clear(Some(&request.operation_id));
+                send_revoke(app, sender, window_id, &grant_token, &request.operation_id);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // Only Windows controllers have a lazy file clipboard (for now): tell
+        // the host to forget the offer straight away.
+        log::info!("file-transfer: file offer ignored: no file clipboard on this platform");
+        send_revoke(app, sender, window_id, &grant_token, &request.operation_id);
+    }
+}
+
+fn send_revoke(app: &AppHandle, host: &str, window_id: u32, grant_token: &str, operation_id: &str) {
+    let app = app.clone();
+    let host = host.to_string();
+    let grant_token = grant_token.to_string();
+    let Ok(body) = serde_json::to_vec(&RevokeBody {
+        operation_id: operation_id.to_string(),
+    }) else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let _ = send_json_stream(&app, &host, KIND_REVOKE, window_id, &grant_token, body).await;
+    });
+}
+
+/// The controller's file clipboard ended (taken over, window gone, expired):
+/// fail waiting reads and tell the host to forget the offer.
+#[cfg(target_os = "windows")]
+pub(crate) fn controller_offer_lost(app: &AppHandle, operation_id: &str) {
+    let mut offers = controller_offers().lock_unpoisoned();
+    let info = offers
+        .current(Instant::now())
+        .filter(|o| o.operation_id == operation_id)
+        .cloned();
+    let slots = offers.clear(Some(operation_id));
+    drop(offers);
+    fail_slots(slots, "offer-expired");
+    if let Some(offer) = info {
+        send_revoke(
+            app,
+            &offer.owner,
+            offer.window_id,
+            &offer.grant_token,
+            operation_id,
+        );
+    }
+}
+
+/// Is the published offer still worth keeping on the clipboard?
+#[cfg(target_os = "windows")]
+pub(crate) fn controller_offer_alive(operation_id: &str) -> bool {
+    controller_offers()
+        .lock_unpoisoned()
+        .current(Instant::now())
+        .filter(|o| o.operation_id == operation_id)
+        .is_some_and(|o| remote_window_exists(&o.owner, o.window_id))
+}
+
+/// A local paste reads file `index`: register the waiting read and ask the host
+/// for the bytes. The answer arrives on the returned channel.
+#[cfg(target_os = "windows")]
+pub(crate) fn start_fetch(
+    app: &AppHandle,
+    operation_id: &str,
+    index: usize,
+) -> Result<tokio::sync::mpsc::Receiver<SlotMsg>, &'static str> {
+    let (tx, rx) = tokio::sync::mpsc::channel(SLOT_QUEUE_CHUNKS);
+    let offer = controller_offers().lock_unpoisoned().begin_slot(
+        operation_id,
+        index,
+        tx.clone(),
+        Instant::now(),
+    )?;
+    if !remote_window_exists(&offer.owner, offer.window_id) {
+        let _ = controller_offers().lock_unpoisoned().cancel_slot(index);
+        return Err("window-closed");
+    }
+    let body = serde_json::to_vec(&FetchBody {
+        operation_id: operation_id.to_string(),
+        index,
+    })
+    .map_err(|_| "encode-failed")?;
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(reason) = send_json_stream(
+            &app,
+            &offer.owner,
+            KIND_FETCH,
+            offer.window_id,
+            &offer.grant_token,
+            body,
+        )
+        .await
+        {
+            log::info!("file-transfer: fetch not sent: {reason}");
+            let _ = controller_offers().lock_unpoisoned().cancel_slot(index);
+            let _ = tx.try_send(SlotMsg::Failed(reason));
+        }
+    });
+    Ok(rx)
+}
+
+/// The paste target let go of the stream before the end.
+#[cfg(target_os = "windows")]
+pub(crate) fn cancel_fetch(index: usize) {
+    let _ = controller_offers().lock_unpoisoned().cancel_slot(index);
+}
+
+/// Is this incoming file stream the answer to a read waiting on our clipboard?
+pub(super) fn wants_file(sender: &str, operation_id: &str, index: usize) -> bool {
+    controller_offers()
+        .lock_unpoisoned()
+        .wants(operation_id, sender, index, Instant::now())
+}
+
+/// Feed one fetched file into the waiting read through the bounded channel
+/// (backpressure: the network is not read faster than the paste target
+/// consumes). Exact-size accounting; a reader that went away is drained.
+pub(super) async fn on_pull_file(
+    sender: &str,
+    operation_id: String,
+    index: usize,
+    grant_token: String,
+    declared: u64,
+    mut reader: livekit::ByteStreamReader,
+    generation: RoomGeneration,
+) {
+    let slot = controller_offers().lock_unpoisoned().take_slot(
+        &operation_id,
+        sender,
+        index,
+        &grant_token,
+        declared,
+        Instant::now(),
+    );
+    let tx = match slot {
+        Ok(tx) => tx,
+        Err(error) => {
+            log::info!(
+                "file-transfer: dropped fetched file stream: {}",
+                error.code()
+            );
+            return;
+        }
+    };
+    let mut accounting = IncomingFile::new(declared);
+    let mut listening = true;
+    let failure = loop {
+        if !generation.is_current() {
+            break Some("offer-expired");
+        }
+        let Ok(next) = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, reader.next()).await else {
+            break Some("timed-out");
+        };
+        let Some(chunk) = next else {
+            break match accounting.finish() {
+                Ok(_) => None,
+                Err(error) => Some(error.code()),
+            };
+        };
+        let Ok(chunk) = chunk else {
+            break Some("stream-broken");
+        };
+        if accounting.accept_chunk(chunk.len()).is_err() {
+            break Some("size-mismatch");
+        }
+        if listening {
+            let sent =
+                tokio::time::timeout(CHUNK_IDLE_TIMEOUT, tx.send(SlotMsg::Chunk(chunk.to_vec())))
+                    .await;
+            // The paste target went away (or stopped reading): keep draining
+            // so the stream ends cleanly, but stop buffering.
+            listening = matches!(sent, Ok(Ok(())));
+        }
+    };
+    match failure {
+        None => {
+            if listening {
+                let _ = tx.send(SlotMsg::End).await;
+            }
+        }
+        Some(code) => {
+            log::info!("file-transfer: fetched file {index} of an offer failed: {code}");
+            let _ = tx.try_send(SlotMsg::Failed(code));
+        }
+    }
+}
+
+/// An answer to a fetch: the host refused the offer (or one file of it).
+/// Returns true if it concerned our offer.
+pub(super) fn controller_on_answer(app: &AppHandle, sender: &str, answer: &DropAnswer) -> bool {
+    let mut offers = controller_offers().lock_unpoisoned();
+    let Some(offer) = offers
+        .current(Instant::now())
+        .filter(|o| o.operation_id == answer.operation_id && o.owner == sender)
+        .cloned()
+    else {
+        return false;
+    };
+    if answer.accepted {
+        return true;
+    }
+    let reason = file_drop::known_reason(answer.reason.as_deref());
+    let slots = match answer.index {
+        Some(index) => offers.take_one(index).into_iter().collect(),
+        None => offers.drain_slots(),
+    };
+    drop(offers);
+    log::info!(
+        "file-transfer: host refused a fetch for window {}: {reason}",
+        offer.window_id
+    );
+    fail_slots(slots, reason);
+    if answer.index.is_none() {
+        file_drop::emit_status(
+            app,
+            FileDropStatus {
+                role: "viewer",
+                window_id: offer.window_id,
+                peer_identity: sender.to_string(),
+                operation_id: answer.operation_id.clone(),
+                status: "pullDenied",
+                file_count: 0,
+                reason: Some(reason),
+            },
+        );
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_our_own_recent_copy_with_an_untouched_clipboard_brings_a_manifest_in() {
+        let op = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert_eq!(
+            take_expected_pull(op, "host", 1, "t", 10),
+            Err("unexpected"),
+            "nothing expected yet"
+        );
+        expect_pull(op, "host", 1, "t", 10);
+        assert_eq!(
+            take_expected_pull(op, "intruder", 1, "t", 10),
+            Err("unexpected")
+        );
+        assert_eq!(
+            take_expected_pull(op, "host", 2, "t", 10),
+            Err("unexpected")
+        );
+        assert_eq!(
+            take_expected_pull(op, "host", 1, "stale", 10),
+            Err("unexpected")
+        );
+        assert_eq!(take_expected_pull(op, "host", 1, "t", 10), Ok(()));
+        assert_eq!(
+            take_expected_pull(op, "host", 1, "t", 10),
+            Err("unexpected"),
+            "one manifest per Copy"
+        );
+    }
+
+    #[test]
+    fn a_newer_local_clipboard_wins_over_the_remote_copy() {
+        let op = "cccccccccccccccccccccccccccccccc";
+        expect_pull(op, "host", 1, "t", 10);
+        assert_eq!(
+            take_expected_pull(op, "host", 1, "t", 11),
+            Err("clipboard-newer")
+        );
+        assert_eq!(
+            take_expected_pull(op, "host", 1, "t", 10),
+            Err("unexpected"),
+            "the expectation is spent either way"
+        );
+    }
+
+    #[test]
+    fn the_manifest_and_fetch_streams_carry_no_file_bytes_or_paths() {
+        // The offer body is exactly the manifest type: names and sizes.
+        let request = DropRequest {
+            operation_id: "0123456789abcdef0123456789abcdef".into(),
+            files: vec![DropFile {
+                name: "a.txt".into(),
+                size: 3,
+            }],
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(!json.contains("path"));
+        assert!(json.len() < MAX_CONTROL_BODY_BYTES);
+    }
+}

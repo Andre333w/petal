@@ -16,7 +16,8 @@ petal-contracts.json` is the authoritative reader list.
 
 The fixture's `topics` key pins every LiveKit data-channel topic Petal uses:
 `petal.telepointer`, `petal.remote-control`,
-`petal.remote-control.clipboard-text`, `petal.viewer-demand`,
+`petal.remote-control.clipboard-text`, `petal.remote-control.file-transfer`,
+`petal.viewer-demand`,
 `petal.pipeline-stats`, `petal.latency-probe`, `petal.draw`, `petal.ai-chat`,
 plus the `plugin/` **prefix** (`topics.pluginPrefix`) reserved for the plugin
 bus (see "Plugin bus" under Data-Channel Wire Formats).
@@ -1161,6 +1162,68 @@ Native desktop clients add one plain-text clipboard extension without changing
   `kind: "text"` remains for IME/composed input and existing harness behavior;
   it is not the native clipboard Paste route.
 
+#### Native file-drop extension (file transfer, stage 1)
+
+Native desktop clients may drop local files onto a remote share. Everything
+rides targeted reliable LiveKit byte streams on
+`petal.remote-control.file-transfer`; the stream attribute `kind` selects the
+step and every other attribute set is exact:
+
+- `request` (controller → host, MIME `application/json`, 1–65,536 bytes,
+  attributes `kind`, `windowId`, `grantToken`): `{operationId, files: [{name,
+  size}]}` with a 32-lowercase-hex `operationId`, 1–100 files, ≤ 512 MiB per
+  file, ≤ 2 GiB per request, names that are a single plain path component
+  (no separators, `..`, `:`, control characters, Windows reserved names or
+  trailing dot/space; case-insensitive duplicates refused). Names are never
+  rewritten: an invalid name refuses the whole request.
+- The host checks the active remote-control grant, then asks its user ONCE
+  for the whole list (consent prompt kind `fileDrop`, 30 s, timeout denies).
+- `answer` (host → controller, MIME `application/json`, attribute `kind`
+  only): `{operationId, accepted, reason?}`; `reason` is a closed code
+  (`consent-denied`, `consent-timed-out`, `not-authorized`, `no-destination`,
+  `too-many-pending`, or a request-validation code).
+- `file` (controller → host, MIME `application/octet-stream`, attributes
+  `kind`, `operationId`, `index`, `grantToken`): one stream per accepted file,
+  `total_length` equal to the declared size and delivered exactly. Each index
+  is accepted once; the grant is re-checked per stream.
+- The host writes to `Downloads/Petal` through a temporary file and a
+  no-overwrite placement (`name (2).ext` on collision). Names, paths and
+  contents are never logged or sent in status/telemetry; only counts and
+  closed reason codes are.
+
+Pull (feature 2, Windows hosts) is a lazy clipboard like RDP's. A native Copy
+request whose host clipboard ends up holding a plain file list (CF_HDROP) is no
+longer only refused, but it also moves nothing and asks nobody:
+
+1. `offer` (host → controller, MIME `application/json`, attributes `kind`,
+   `windowId`, `grantToken`; body as `request`: the Copy's `operationId`,
+   names and sizes). The host keeps the local paths (10 min TTL, one offer per
+   controller, a newer Copy replaces it) and no consent prompt is shown.
+2. The controller accepts an offer only if it matches its own Copy from the
+   last 60 s (operation id, host, window, grant token) and its local clipboard
+   has not changed since that Copy. On Windows it publishes the manifest as a
+   delay-rendered file list on its system clipboard (file group descriptor +
+   one stream per file); other platforms ignore the offer and send `revoke`.
+3. `fetch` (controller → host, JSON, attributes `kind`, `windowId`,
+   `grantToken`; body `{operationId, index}`) is sent when a local paste
+   reads file `index`. At the FIRST fetch of an offer the host asks its user
+   once for the whole list (consent prompt kind `filePull`, 30 s, timeout
+   denies); on approval it sends that file as a `file` stream (same attributes
+   and exact-size rule as a drop; the controller accepts only a stream a
+   waiting read asked for, whose declared length equals the manifest size).
+   Later fetches of the same offer need no new question. A refusal is an
+   `answer` with `accepted: false`, a closed `reason` and, when it concerns
+   one file, its `index`.
+4. `revoke` (controller → host, JSON, same attributes; body `{operationId}`)
+   is sent when the controller's clipboard no longer holds the offer.
+
+Pasting inside the controlled window stays a plain local copy on the host; the
+protocol is not involved. A paste on the controller lands wherever the user
+pasted it (the paste target writes it); Petal writes no file for a pull.
+Folders are not offered yet. The text clipboard contract is unchanged.
+
+Browser peers do not implement this extension and ignore the topic.
+
 The machine-readable contract entries are `remoteClipboardMessages`,
 `remoteClipboardStreams`, `topics.remoteClipboardText`, and the added
 `copyRequest`/`clipboardTextStream` policy entries in
@@ -1178,6 +1241,10 @@ Transport policy is authoritative in the contract fixture:
 | discrete scroll, key, text | reliable | host | authenticated controller |
 | `copyRequest` | reliable | host | authenticated controller |
 | `clipboardTextStream` | reliable | one targeted native participant | active remote-control grant |
+| `fileDropRequest`, `fileDropStream` | reliable | host | active remote-control grant |
+| `fileDropAnswer` | reliable | controller | authenticated host |
+| `filePullOffer`, `filePullStream` | reliable | controller | authenticated host |
+| `filePullFetch`, `filePullRevoke` | reliable | host | active remote-control grant |
 | `inputBundle` (redundant input, below) | lossy | host | authenticated controller |
 
 The exact machine-readable matrix is

@@ -186,6 +186,10 @@ mod updater;
 // Tiny quit command (issue #20) -- best-effort leave_room + app.exit(0).
 mod quit;
 mod remote_clipboard;
+mod remote_file_transfer;
+mod remote_file_lazy;
+#[cfg(target_os = "windows")]
+mod windows_file_clipboard;
 mod remote_control;
 mod remote_control_core;
 mod remote_control_redundant;
@@ -1293,6 +1297,8 @@ pub fn run() {
             remote_control::remote_clipboard_copy,
             #[cfg(target_os = "macos")]
             remote_control::remote_clipboard_paste,
+            remote_control::file_drop::remote_file_drop_send,
+            remote_control::file_drop::remote_control_answer_file_drop,
             #[cfg(target_os = "macos")]
             remote_control::remote_control_request_escalation,
             #[cfg(target_os = "macos")]
@@ -1882,6 +1888,8 @@ pub fn run() {
             remote_control::remote_control_set_active,
             remote_control::remote_clipboard_copy,
             remote_control::remote_clipboard_paste,
+            remote_control::file_drop::remote_file_drop_send,
+            remote_control::file_drop::remote_control_answer_file_drop,
             remote_control::remote_control_request_escalation,
             remote_control::remote_control_request_timed_out,
             remote_control::remote_control_revoke,

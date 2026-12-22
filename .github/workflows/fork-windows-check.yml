@@ -62,7 +62,11 @@ jobs:
         working-directory: apps/desktop
       - run: npm run check
         working-directory: apps/desktop
-      - run: npm test
+      - run: node --import tsx --test tests/*.test.ts
+        working-directory: apps/desktop
+        if: always()
+      # The lease-ledger case is macOS-only; frontend-gate.yml skips it the same way.
+      - run: node --test --test-skip-pattern='tears down its whole spawned group' scripts/test-remote-control-harness-preflight.mjs scripts/test-remote-control-exit-accounting.mjs scripts/test-remote-control-observation.mjs scripts/test-remote-control-held-input.mjs scripts/test-process-lease-ledger.mjs scripts/test-remote-control-share-readiness.mjs scripts/test-remote-control-share-border.mjs scripts/test-harness-timeouts.mjs scripts/test-measure-camera-intent.mjs scripts/test-remote-control-display-share.mjs
         working-directory: apps/desktop
         if: always()
   installer:

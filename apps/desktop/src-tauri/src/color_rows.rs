@@ -207,8 +207,7 @@ mod tests {
             let c = forward_row_coeffs(profile);
             let mut off_by_one = [0u32; 3];
             let mut bgra = vec![255u8; 256 * 256 * 4];
-            let (mut y, mut cb, mut cr) =
-                (vec![0u8; 65_536], vec![0u8; 65_536], vec![0u8; 65_536]);
+            let (mut y, mut cb, mut cr) = (vec![0u8; 65_536], vec![0u8; 65_536], vec![0u8; 65_536]);
             for r in 0..=255u8 {
                 for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
                     px[0] = i as u8;
@@ -235,11 +234,17 @@ mod tests {
                     }
                 }
             }
-            eprintln!("forward {:?}/{:?}: off by one (Y, Cb, Cr) = {off_by_one:?} of 16777216", profile.matrix, profile.range);
+            eprintln!(
+                "forward {:?}/{:?}: off by one (Y, Cb, Cr) = {off_by_one:?} of 16777216",
+                profile.matrix, profile.range
+            );
             if profile.range == PixelRange::Full {
                 assert_eq!(off_by_one[0], 0, "full-range luma must be exact");
             }
-            assert!(off_by_one.iter().all(|&n| n < 16_777), "{profile:?}: {off_by_one:?}");
+            assert!(
+                off_by_one.iter().all(|&n| n < 16_777),
+                "{profile:?}: {off_by_one:?}"
+            );
         }
     }
 
@@ -257,14 +262,26 @@ mod tests {
                     i420_row_to_bgra(&y, &[u; 256], &[v; 256], &mut out, &c);
                     for (px, &y) in out.chunks_exact(4).zip(&y).step_by(2) {
                         let want = ycbcr_to_rgb_8bit(YCbCr8 { y, cb: u, cr: v }, profile);
-                        assert_eq!((px[0], px[2], px[3]), (want.b, want.r, 255), "{profile:?} {y} {u} {v}");
+                        assert_eq!(
+                            (px[0], px[2], px[3]),
+                            (want.b, want.r, 255),
+                            "{profile:?} {y} {u} {v}"
+                        );
                         let diff = px[1].abs_diff(want.g);
-                        assert!(diff <= 1, "{profile:?} {y} {u} {v}: {} vs {}", px[1], want.g);
+                        assert!(
+                            diff <= 1,
+                            "{profile:?} {y} {u} {v}: {} vs {}",
+                            px[1],
+                            want.g
+                        );
                         off_by_one += u32::from(diff);
                     }
                 }
             }
-            eprintln!("inverse {:?}/{:?}: green off by one = {off_by_one} of 16777216", profile.matrix, profile.range);
+            eprintln!(
+                "inverse {:?}/{:?}: green off by one = {off_by_one} of 16777216",
+                profile.matrix, profile.range
+            );
             assert!(off_by_one < 167_772, "{profile:?}: {off_by_one}");
         }
     }

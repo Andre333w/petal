@@ -89,6 +89,10 @@
      * when off, exactly like `aiChatVisible`; defaults to false so a caller
      * that omits it fails closed rather than showing the button. */
     debugShown?: boolean;
+    /** Windows sharers only: whether the share is scaled to Full HD for smooth
+     * playback. Null hides the button (the sharer has no such mode). */
+    videoMode?: boolean | null;
+    onToggleVideoMode?: () => void;
     drawActive?: boolean;
     onToggleDraw?: () => void;
     /** #376 item 4: shown as a small muted chip on the Control pill, only
@@ -168,6 +172,8 @@
     controlModesSupported = false,
     onToggleDebug,
     debugShown = false,
+    videoMode = null,
+    onToggleVideoMode,
     drawActive = false,
     onToggleDraw,
     remoteControlLatency = null,
@@ -384,6 +390,12 @@
   // is (also local, also optimistic, never a query into some other truth).
   let debugActive = $state(false);
   const debugActionLabel = $derived(debugActive ? 'Hide debug stats' : 'Show debug stats');
+
+  const videoModeTitle = $derived(
+    videoMode
+      ? 'Video mode is on: Full HD, smooth playback. Click for full resolution (sharper text).'
+      : 'Switch this share to Full HD for smooth video playback'
+  );
 
   function onDebugClick() {
     debugActive = !debugActive;
@@ -652,6 +664,21 @@
           <path d="M17.2 17c2.1.1 3.8 1.9 3.8 4"></path>
         </svg>
         <span>Debug</span>
+      </button>
+    {/if}
+
+    {#if videoMode !== null && onToggleVideoMode}
+      <button
+        type="button"
+        class="header-btn video-mode-btn"
+        class:active={videoMode}
+        onclick={onToggleVideoMode}
+        onmousedown={stopMouseDown}
+        title={videoModeTitle}
+        aria-label={videoModeTitle}
+        aria-pressed={videoMode}
+      >
+        <span>Full HD</span>
       </button>
     {/if}
 
@@ -1229,6 +1256,7 @@
   /* #669 bonus a11y fix: pressed-state styling to match .ai-chat-btn.active,
      now that the Debug button also tracks pressed state (aria-pressed +
      Show/Hide label) instead of being fire-and-forget. */
+  .video-mode-btn.active,
   .debug-btn.active {
     background: color-mix(in srgb, var(--identity-header-ink) 18%, transparent);
     border-color: color-mix(in srgb, var(--identity-header-ink) 26%, transparent);

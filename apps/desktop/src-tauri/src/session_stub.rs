@@ -2116,6 +2116,11 @@ pub(crate) async fn start_share_token(
     room_connection
         .set_shared_control_mode(token, control_mode)
         .await;
+    if crate::share_video_mode::supported(token) {
+        room_connection
+            .set_shared_video_mode(token, crate::share_video_mode::enabled(token))
+            .await;
+    }
     // Local replay gate: the mode routes cursor-preserving vs full-control.
     crate::windows_remote_control::set_share_mode(token, control_mode);
 
@@ -3507,6 +3512,11 @@ pub async fn join_room_command(
         generation.clone(),
     );
     crate::draw::start_receiver_for_room(&app, room_connection.room().clone(), generation.clone());
+    crate::share_video_mode::start_receiver_for_room(
+        &app,
+        room_connection.room().clone(),
+        generation.clone(),
+    );
     // Plugin data bus (plugins/README.md §2.6), Windows parity with
     // session/room.rs: without this the bus is send-only here -- publishes go
     // out but no `plugin-data` / `plugin-state-changed` event ever arrives.

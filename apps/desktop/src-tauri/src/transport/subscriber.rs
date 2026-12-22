@@ -2835,6 +2835,12 @@ pub(crate) fn start_compositor_feed(
                                 window_id,
                             );
                     }
+                    crate::share_video_mode::observe_remote(
+                        &app,
+                        &owner_identity,
+                        window_id,
+                        &participant.metadata(),
+                    );
                     if !crate::windows_compositor::window_open_for(&key) {
                         crate::windows_compositor::create_window(
                             &app,
@@ -2972,6 +2978,12 @@ pub(crate) fn start_compositor_feed(
                             crate::transport::publisher::shared_window_control_mode_from_metadata(
                                 &metadata, window_id,
                             );
+                        crate::share_video_mode::observe_remote(
+                            &app,
+                            &owner_identity,
+                            window_id,
+                            &metadata,
+                        );
                         crate::windows_compositor::update_window_metadata(
                             &app,
                             (owner_identity.clone(), window_id),

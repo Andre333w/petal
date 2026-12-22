@@ -3079,6 +3079,19 @@ impl RoomConnection<Arc<Room>> {
         }
     }
 
+    /// Publish one share's video mode, so every viewer's header shows the state
+    /// the sharer really applied.
+    pub async fn set_shared_video_mode(&self, window_id: u32, enabled: bool) {
+        let metadata = {
+            let mut share_metadata = self.share_metadata.lock_unpoisoned();
+            share_metadata.video_modes.insert(window_id, enabled);
+            encode_window_metadata(&share_metadata)
+        };
+        if let Err(e) = self.room.local_participant().set_metadata(metadata).await {
+            log::warn!("publisher: failed to publish video mode for window {window_id}: {e}");
+        }
+    }
+
     /// Publish whether one shared window may be remote-controlled, so remote
     /// receivers can hide the affordance instead of offering a button that
     /// will be refused. Discoverability only -- the authorization itself is
@@ -4596,6 +4609,9 @@ const PETAL_WINDOW_COLOR_PROFILES_METADATA_KEY: &str = "petalWindowColorProfiles
 pub const PETAL_WINDOW_KINDS_METADATA_KEY: &str = "petalWindowKinds";
 const PETAL_WINDOW_SHARE_INSTANCES_METADATA_KEY: &str = "petalWindowShareInstances";
 pub const PETAL_WINDOW_CONTROL_MODES_METADATA_KEY: &str = "petalWindowControlModes";
+/// Per-window video mode (`share_video_mode`). A present entry also says that
+/// this sharer can switch it; older sharers never write the key.
+pub const PETAL_WINDOW_VIDEO_MODES_METADATA_KEY: &str = "petalWindowVideoModes";
 const PETAL_WINDOW_REGIONS_METADATA_KEY: &str = "petalWindowRegions";
 /// Per-share remote-control permission, host-owned. ONLY `false` entries are
 /// encoded, so absence means "allowed" and a sharer that predates this key
@@ -4652,6 +4668,7 @@ struct ShareMetadata {
     kinds: HashMap<u32, SharedSourceKind>,
     share_instances: HashMap<u32, String>,
     control_modes: HashMap<u32, crate::remote_control_core::RemoteControlMode>,
+    video_modes: HashMap<u32, bool>,
     regions: HashMap<u32, SharedRegionDescriptor>,
     /// Per-share remote-control permission. Absent == allowed (see the key's
     /// doc); only `false` is ever encoded.
@@ -4708,6 +4725,7 @@ fn clear_share_metadata_for_generation(
     metadata.kinds.remove(&window_id);
     metadata.share_instances.remove(&window_id);
     metadata.control_modes.remove(&window_id);
+    metadata.video_modes.remove(&window_id);
     metadata.regions.remove(&window_id);
     metadata.remote_control_allowed.remove(&window_id);
     true
@@ -4837,6 +4855,17 @@ fn encode_window_metadata(metadata: &ShareMetadata) -> String {
         PETAL_WINDOW_CONTROL_MODES_METADATA_KEY.to_string(),
         serde_json::Value::Object(encoded_control_modes),
     );
+    if !metadata.video_modes.is_empty() {
+        let encoded_video_modes: serde_json::Map<String, serde_json::Value> = metadata
+            .video_modes
+            .iter()
+            .map(|(window_id, on)| (window_id.to_string(), serde_json::Value::Bool(*on)))
+            .collect();
+        root.insert(
+            PETAL_WINDOW_VIDEO_MODES_METADATA_KEY.to_string(),
+            serde_json::Value::Object(encoded_video_modes),
+        );
+    }
     // Only DENIALS are encoded. Absence therefore means "allowed", which is
     // what keeps a pre-key sharer behaving as before, and keeps the common
     // case (everything allowed) off the wire entirely.
@@ -5057,6 +5086,15 @@ pub fn shared_window_sharer_client_from_metadata(metadata: &str) -> SharerClient
         Some("web") => SharerClientKind::Web,
         _ => SharerClientKind::Native,
     }
+}
+
+/// A share's video mode, or `None` when the sharer does not support it.
+pub fn shared_window_video_mode_from_metadata(metadata: &str, window_id: u32) -> Option<bool> {
+    serde_json::from_str::<serde_json::Value>(metadata)
+        .ok()?
+        .get(PETAL_WINDOW_VIDEO_MODES_METADATA_KEY)?
+        .get(window_id.to_string())?
+        .as_bool()
 }
 
 /// metadata). Unknown/absent defaults to FullControl for displays and
@@ -5916,6 +5954,20 @@ mod track_name_tests {
             shared_window_color_profile_from_metadata(&metadata, 999),
             None
         );
+    }
+
+    #[test]
+    fn video_mode_metadata_round_trips_and_is_absent_without_support() {
+        let mut metadata = ShareMetadata::default();
+        let encoded = encode_window_metadata(&metadata);
+        assert_eq!(shared_window_video_mode_from_metadata(&encoded, 7), None);
+        metadata.video_modes.insert(7, false);
+        metadata.video_modes.insert(8, true);
+        let encoded = encode_window_metadata(&metadata);
+        assert_eq!(shared_window_video_mode_from_metadata(&encoded, 7), Some(false));
+        assert_eq!(shared_window_video_mode_from_metadata(&encoded, 8), Some(true));
+        assert_eq!(shared_window_video_mode_from_metadata(&encoded, 9), None);
+        assert_eq!(shared_window_video_mode_from_metadata("not json", 7), None);
     }
 
     #[test]

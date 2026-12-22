@@ -675,3 +675,22 @@ test('remote control pointer draft carries an optional clickCount for real doubl
   assert.match(ipc, /clickCount\?: number;/);
   assert.match(remoteControlCoreRs, /pub click_count: Option<u32>,/);
 });
+
+test('the video mode button needs a published value and never guesses the state', () => {
+  const header = readFileSync(
+    new URL('../src/lib/components/RemoteWindowHeader.svelte', import.meta.url),
+    'utf8'
+  );
+  const surface = readFileSync(
+    new URL('../src/routes/compositor/surface/+page.svelte', import.meta.url),
+    'utf8'
+  );
+  assert.match(header, /videoMode = null,/);
+  assert.match(header, /\{#if videoMode !== null && onToggleVideoMode\}/);
+  assert.match(header, /aria-pressed=\{videoMode\}/);
+  // Toggling only sends a request; the sharer's metadata event sets the state.
+  const toggle = surface.match(/function onToggleVideoMode\(\) \{([\s\S]*?)\n  \}/)?.[1] ?? '';
+  assert.match(toggle, /COMMANDS\.requestShareVideoMode/);
+  assert.doesNotMatch(toggle, /videoMode = /);
+  assert.match(surface, /EVENTS\.remoteShareVideoModeChanged/);
+});

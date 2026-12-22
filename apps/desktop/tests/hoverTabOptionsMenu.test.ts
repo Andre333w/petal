@@ -14,6 +14,8 @@ import {
   QUALITY_PRIORITY_CHOICES,
   QUALITY_PRIORITY_SECTION_LABEL,
   SHARE_FPS_SECTION_LABEL,
+  VIDEO_MODE_MENU_ITEM_ID,
+  VIDEO_MODE_MENU_ITEM_LABEL,
   buildHoverTabMenuEntries,
   type WindowsCaptureMenuState
 } from '../src/lib/data/hoverTabMenu.ts';
@@ -393,6 +395,32 @@ test('Windows capture choices take the priority section slot with frame-rate cei
   assert.equal(CURSOR_IN_VIDEO_MENU_ITEM_ID, 'share-cursor-in-video');
   assert.equal(CURSOR_IN_VIDEO_MENU_ITEM_LABEL, 'Show system cursor');
   assert.equal(entries.filter((entry) => entry.kind === 'cursor-in-video').length, 1);
+});
+
+test('video mode follows the frame rates and stays actionable on a running share', () => {
+  for (const shared of [false, true]) {
+    for (const videoMode of [false, true]) {
+      const entries = hoverEntriesWith(shared, windowsCapture({ videoMode }));
+      const index = entries.findIndex((entry) => entry.kind === 'video-mode');
+      assert.equal(entries[index - 1]?.kind, 'fps');
+      assert.deepEqual(entries[index], {
+        kind: 'video-mode',
+        id: VIDEO_MODE_MENU_ITEM_ID,
+        text: VIDEO_MODE_MENU_ITEM_LABEL,
+        checked: videoMode,
+        enabled: true
+      });
+      const calls: boolean[] = [];
+      dispatchShareOptionsMenuEntry(entries[index], {
+        onPriority() {}, onControlMode() {}, onDraw() {}, onAiChat() {}, onDebug() {},
+        onVideoMode: (enabled) => calls.push(enabled)
+      })?.();
+      assert.deepEqual(calls, [!videoMode]);
+    }
+  }
+  // Petal View reports null, and nothing is offered there.
+  const none = hoverEntriesWith(true, windowsCapture({ videoMode: null }));
+  assert.equal(none.some((entry) => entry.kind === 'video-mode'), false);
 });
 
 test('Windows capture choices are inert while shared and where the geometry cannot carry them', () => {

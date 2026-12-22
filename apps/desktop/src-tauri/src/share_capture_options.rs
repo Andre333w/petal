@@ -50,6 +50,10 @@ pub struct ShareCaptureOptions {
     /// matching macOS (`with_shows_cursor(false)`): the sharer's pointer
     /// already travels on the telepointer channel.
     pub cursor_in_video: bool,
+    /// Whether the share is scaled down to Full HD (`share_video_mode`), or
+    /// `None` where that is not offered. Unlike the other two it can be changed
+    /// while the window is shared.
+    pub video_mode: Option<bool>,
 }
 
 static PENDING_FPS: LazyLock<Mutex<HashMap<u32, u32>>> =
@@ -130,6 +134,7 @@ fn set_pending(window_id: u32, fps: u32) -> Result<(), String> {
 pub(crate) fn clear(window_id: u32) {
     PENDING_FPS.lock_unpoisoned().remove(&window_id);
     CURSOR_IN_VIDEO.lock_unpoisoned().remove(&window_id);
+    crate::share_video_mode::clear(window_id);
 }
 
 /// Whether this window's next share captures the system cursor. Read by the
@@ -196,6 +201,8 @@ fn options_for_geometry(
         choices,
         selected_fps,
         cursor_in_video: cursor_in_video(window_id),
+        video_mode: crate::share_video_mode::supported(window_id)
+            .then(|| crate::share_video_mode::enabled(window_id)),
     }
 }
 

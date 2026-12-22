@@ -41,12 +41,21 @@ use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Resource,
-    ID3D11Texture2D, D3D11_BIND_FLAG, D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_FLAG, D3D11_MAP_READ,
-    D3D11_RESOURCE_MISC_FLAG, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING,
+    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_FLAG,
+    D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_FLAG, D3D11_MAP_READ, D3D11_RESOURCE_MISC_FLAG,
+    D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -407,6 +416,18 @@ pub(crate) fn unregister_capture_signal(token: u32) {
     capture_signal_registry().lock_unpoisoned().remove(&token);
 }
 
+/// Wake a share's capture thread so it notices a changed per-share choice
+/// even when its window is static and WGC delivers nothing.
+pub(crate) fn wake_capture(token: u32) {
+    let signal = capture_signal_registry()
+        .lock_unpoisoned()
+        .get(&token)
+        .and_then(Weak::upgrade);
+    if let Some(signal) = signal {
+        signal.notify_arrival();
+    }
+}
+
 /// Request a capture-thread-owned transition back to WGC's visible border.
 /// The request is intentionally internal: only the native sharer overlay can
 /// detect that its replacement became untrustworthy.
@@ -710,11 +731,12 @@ pub fn capture_one_shot(token: u32, timeout: Duration) -> Result<BgraFrame, Stri
         region.as_ref(),
         &mut canvas_texture,
         None,
+        None,
     );
     let _ = session.Close();
     let _ = pool.Close();
     close_item(&item);
-    result
+    result.map(|(frame, _)| frame)
 }
 
 /// Everything needed to pump frames after setup completes. Owned by the
@@ -738,6 +760,7 @@ struct CaptureSetup {
     /// share is the one streaming); its texture pool goes once the share
     /// stops feeding a stream.
     gpu_tap: crate::streaming::gpu_tap::Producer,
+    video: VideoModeCapture,
 }
 
 fn capture_thread_main(
@@ -990,6 +1013,7 @@ fn setup_capture(
         closed_token,
         arrival_token,
         gpu_tap: crate::streaming::gpu_tap::Producer::for_capture(target.kind() == TargetKind::Window, region.is_some()),
+        video: VideoModeCapture::default(),
     })
 }
 
@@ -1016,6 +1040,7 @@ fn run_pump_loop(
         loop {
             if signal.stop_requested()
                 || signal.system_indicator_pending()
+                || setup.video.left(token)
                 || state.frames_arrived.load(Ordering::Relaxed) != seen_arrivals
             {
                 break;
@@ -1159,6 +1184,7 @@ fn run_pump_loop(
                 state,
                 on_frame,
                 Some((&mut setup.gpu_tap, token)),
+                (&mut setup.video, token),
             );
         }
         let delivered = state.frames_delivered.load(Ordering::Relaxed);
@@ -1197,6 +1223,7 @@ fn drain_and_push(
     state: &CaptureState,
     on_frame: &(impl Fn(BgraFrame) + Send + Sync),
     gpu_tap: Option<(&mut crate::streaming::gpu_tap::Producer, u32)>,
+    (video, token): (&mut VideoModeCapture, u32),
 ) {
     // Latest-wins drain: release older frames, keep only the newest.
     let mut last: Option<Direct3D11CaptureFrame> = None;
@@ -1211,7 +1238,20 @@ fn drain_and_push(
             Err(_) => break,
         }
     }
+    let video_on = region.is_none() && crate::share_video_mode::enabled(token);
+    // Leaving video mode: the scaler still holds the last full-size picture.
+    let scaler = if video_on { None } else { video.reset() };
     let Some(frame) = last else {
+        if let Some(scaler) = scaler {
+            match scaler.full_frame(context, staging, *current_size) {
+                Ok(Some(frame)) => {
+                    state.frames_delivered.fetch_add(1, Ordering::Relaxed);
+                    on_frame(frame);
+                }
+                Ok(None) => {}
+                Err(error) => set_terminal_error(state, &error),
+            }
+        }
         return;
     };
     match copy_frame_to_bgra(
@@ -1226,10 +1266,13 @@ fn drain_and_push(
         region,
         canvas_texture,
         gpu_tap,
+        video_on.then_some(video),
     ) {
-        Ok(frame) => {
+        Ok((frame, source_size)) => {
             state.frames_delivered.fetch_add(1, Ordering::Relaxed);
-            *state.captured_size.lock_unpoisoned() = Some((frame.width, frame.height));
+            // The size of the source, not of a scaled frame: pointer mapping
+            // compares it with the window's own rectangles.
+            *state.captured_size.lock_unpoisoned() = Some(source_size);
             on_frame(frame);
         }
         Err(error) => set_terminal_error(state, &error),
@@ -1249,7 +1292,8 @@ fn copy_frame_to_bgra(
     region: Option<&RegionCaptureSpec>,
     canvas_texture: &mut Option<(ID3D11Resource, ID3D11RenderTargetView)>,
     gpu_tap: Option<(&mut crate::streaming::gpu_tap::Producer, u32)>,
-) -> Result<BgraFrame, String> {
+    video: Option<&mut VideoModeCapture>,
+) -> Result<(BgraFrame, (u32, u32)), String> {
     let captured_at_100ns = frame.SystemRelativeTime().map_or(i64::MIN, |time| time.Duration);
     let content_size = frame
         .ContentSize()
@@ -1288,6 +1332,7 @@ fn copy_frame_to_bgra(
     let source_resource: ID3D11Resource = source
         .cast()
         .map_err(|error| format!("texture cast to ID3D11Resource failed: {error}"))?;
+    let mut scaled: Option<(ID3D11Resource, (u32, u32))> = None;
     let (output_width, output_height, region_generation) = if let Some(region) = region {
         let right = region.roi.x.saturating_add(region.roi.width);
         let bottom = region.roi.y.saturating_add(region.roi.height);
@@ -1356,15 +1401,23 @@ fn copy_frame_to_bgra(
             Some(region.generation),
         )
     } else {
-        unsafe {
-            context.CopyResource(&staging.1, &source_resource);
+        scaled = video.and_then(|video| {
+            video.scale(device, context, &source, content_size, captured_at_100ns)
+        });
+        if let Some((_, (width, height))) = scaled {
+            (width as usize, height as usize, None)
+        } else {
+            unsafe {
+                context.CopyResource(&staging.1, &source_resource);
+            }
+            (
+                content_size.Width as usize,
+                content_size.Height as usize,
+                None,
+            )
         }
-        (
-            content_size.Width as usize,
-            content_size.Height as usize,
-            None,
-        )
     };
+    let source_size = frame_output_dimensions(content_size, region);
 
     // Live stream (client mode): the same pixels the staging copy just read,
     // copied on the GPU for the stream's encoder.
@@ -1378,26 +1431,48 @@ fn copy_frame_to_bgra(
             device,
             context,
             tap_source,
-            (output_width as u32, output_height as u32),
+            source_size,
             crate::streaming::streamer_mode::frame_excludes_petal(captured_at_100ns),
         );
     }
 
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    unsafe {
-        context
-            .Map(&staging.1, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .map_err(|error| format!("staging Map failed: {error}"))?;
-    }
+    let readback = scaled.as_ref().map_or(&staging.1, |(resource, _)| resource);
+    let bgra = read_staging(context, readback, output_width, output_height)?;
+    let _ = frame.Close();
 
-    let width = output_width;
-    let height = output_height;
+    Ok((
+        BgraFrame {
+            bgra,
+            bytes_per_row: output_width * 4,
+            width: output_width as u32,
+            height: output_height as u32,
+            capture_wall_time_us: crate::time_util::now_us(),
+            region_generation,
+            captured_at_100ns,
+        },
+        source_size,
+    ))
+}
+
+/// Map a CPU-readable texture and copy it out as tightly packed BGRA.
+fn read_staging(
+    context: &ID3D11DeviceContext,
+    staging: &ID3D11Resource,
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, String> {
     let bytes_per_row = width
         .checked_mul(4)
         .ok_or_else(|| "capture frame width overflow".to_string())?;
     let total = bytes_per_row
         .checked_mul(height)
         .ok_or_else(|| "capture frame size overflow".to_string())?;
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe {
+        context
+            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|error| format!("staging Map failed: {error}"))?;
+    }
     let mut bgra = vec![0u8; total];
     unsafe {
         let src_base = mapped.pData as *const u8;
@@ -1408,22 +1483,249 @@ fn copy_frame_to_bgra(
                 bytes_per_row,
             );
         }
-        context.Unmap(&staging.1, 0);
+        context.Unmap(staging, 0);
     }
-    let _ = frame.Close();
+    Ok(bgra)
+}
 
-    let (frame_width, frame_height) = frame_output_dimensions(content_size, region);
-    debug_assert_eq!(frame_width as usize, output_width);
-    debug_assert_eq!(frame_height as usize, output_height);
-    Ok(BgraFrame {
-        bgra,
-        bytes_per_row,
-        width: frame_width,
-        height: frame_height,
-        capture_wall_time_us: crate::time_util::now_us(),
-        region_generation,
-        captured_at_100ns,
-    })
+/// Video mode (`share_video_mode`) on the capture thread.
+#[derive(Default)]
+struct VideoModeCapture {
+    scaler: Option<GpuDownscaler>,
+    /// The GPU refused to scale: frames stay full size until the mode is
+    /// switched again, and the reason is logged once.
+    failed: bool,
+}
+
+impl VideoModeCapture {
+    /// The mode was switched off while a scaler is still held.
+    fn left(&self, token: u32) -> bool {
+        self.scaler.is_some() && !crate::share_video_mode::enabled(token)
+    }
+
+    fn reset(&mut self) -> Option<GpuDownscaler> {
+        self.failed = false;
+        self.scaler.take()
+    }
+
+    /// Scale `source` down, returning the staging texture that holds the result
+    /// and its size. `None` means "read the frame back at full size".
+    fn scale(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11Texture2D,
+        content_size: SizeInt32,
+        captured_at_100ns: i64,
+    ) -> Option<(ID3D11Resource, (u32, u32))> {
+        let input = (content_size.Width as u32, content_size.Height as u32);
+        let output = crate::share_video_mode::output_size(input.0, input.1);
+        if output.is_none() {
+            self.scaler = None;
+        }
+        let output = output.filter(|_| !self.failed)?;
+        // During a resize one frame can still carry a texture of the old size.
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { source.GetDesc(&mut desc) };
+        if (desc.Width, desc.Height) != input {
+            return None;
+        }
+        let result = (|| {
+            if self.scaler.as_ref().is_none_or(|s| s.input_size != input) {
+                self.scaler = None;
+                self.scaler = Some(GpuDownscaler::new(device, context, input, output)?);
+                log::info!(
+                    "windows screen capture: video mode scales {}x{} to {}x{} on the GPU",
+                    input.0, input.1, output.0, output.1
+                );
+            }
+            let scaler = self.scaler.as_mut().ok_or("no scaler")?;
+            let source: ID3D11Resource = source
+                .cast()
+                .map_err(|error| format!("texture cast failed: {error}"))?;
+            unsafe { context.CopyResource(&scaler.input, &source) };
+            scaler.captured_at_100ns = captured_at_100ns;
+            scaler.run(context)?;
+            Ok::<_, String>((scaler.staging.clone(), output))
+        })();
+        match result {
+            Ok(scaled) => Some(scaled),
+            Err(error) => {
+                log::warn!(
+                    "windows screen capture: video mode is on but the GPU cannot scale; frames stay {}x{}: {error}",
+                    input.0, input.1
+                );
+                self.scaler = None;
+                self.failed = true;
+                None
+            }
+        }
+    }
+}
+
+/// Scales BGRA frames with the D3D11 video processor. It keeps its own copy of
+/// the last full-size frame, so leaving video mode can restore a static window.
+struct GpuDownscaler {
+    input_size: (u32, u32),
+    input: ID3D11Resource,
+    input_view: Option<ID3D11VideoProcessorInputView>,
+    output: ID3D11Resource,
+    output_view: Option<ID3D11VideoProcessorOutputView>,
+    staging: ID3D11Resource,
+    video_context: ID3D11VideoContext,
+    processor: ID3D11VideoProcessor,
+    captured_at_100ns: i64,
+}
+
+impl GpuDownscaler {
+    fn new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        input_size: (u32, u32),
+        output_size: (u32, u32),
+    ) -> Result<Self, String> {
+        let size = |(width, height): (u32, u32)| SizeInt32 {
+            Width: width as i32,
+            Height: height as i32,
+        };
+        let video_device: ID3D11VideoDevice = device
+            .cast()
+            .map_err(|error| format!("ID3D11VideoDevice unavailable: {error}"))?;
+        let video_context: ID3D11VideoContext = context
+            .cast()
+            .map_err(|error| format!("ID3D11VideoContext unavailable: {error}"))?;
+        let (input, _) = create_gpu_canvas_texture(device, size(input_size))?;
+        let (output, _) = create_gpu_canvas_texture(device, size(output_size))?;
+        let (_, staging) = create_staging_texture(device, size(output_size))?;
+        let rate = DXGI_RATIONAL {
+            Numerator: 60,
+            Denominator: 1,
+        };
+        let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: rate,
+            InputWidth: input_size.0,
+            InputHeight: input_size.1,
+            OutputFrameRate: rate,
+            OutputWidth: output_size.0,
+            OutputHeight: output_size.1,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let output_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut input_view = None;
+        let mut output_view = None;
+        // SAFETY: every descriptor and out-parameter outlives its call, and
+        // the views refer to textures this struct keeps alive.
+        let processor = unsafe {
+            let enumerator = video_device
+                .CreateVideoProcessorEnumerator(&content)
+                .map_err(|error| format!("CreateVideoProcessorEnumerator failed: {error}"))?;
+            let processor = video_device
+                .CreateVideoProcessor(&enumerator, 0)
+                .map_err(|error| format!("CreateVideoProcessor failed: {error}"))?;
+            video_device
+                .CreateVideoProcessorInputView(
+                    &input,
+                    &enumerator,
+                    &input_desc,
+                    Some(&mut input_view),
+                )
+                .map_err(|error| format!("CreateVideoProcessorInputView failed: {error}"))?;
+            video_device
+                .CreateVideoProcessorOutputView(
+                    &output,
+                    &enumerator,
+                    &output_desc,
+                    Some(&mut output_view),
+                )
+                .map_err(|error| format!("CreateVideoProcessorOutputView failed: {error}"))?;
+            // Full-range RGB in and out: this step only scales.
+            let rgb = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+            video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &rgb);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &rgb);
+            // No driver "enhancements": they would change shared colours.
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            processor
+        };
+        Ok(Self {
+            input_size,
+            input,
+            input_view,
+            output,
+            output_view,
+            staging,
+            video_context,
+            processor,
+            captured_at_100ns: i64::MIN,
+        })
+    }
+
+    /// Scale the held input into the staging texture.
+    fn run(&self, context: &ID3D11DeviceContext) -> Result<(), String> {
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(self.input_view.clone()),
+            ..Default::default()
+        };
+        // SAFETY: the stream's view reference is released right after the call.
+        let result = unsafe {
+            self.video_context.VideoProcessorBlt(
+                &self.processor,
+                self.output_view.as_ref(),
+                0,
+                std::slice::from_ref(&stream),
+            )
+        };
+        drop(std::mem::ManuallyDrop::into_inner(stream.pInputSurface));
+        result.map_err(|error| format!("VideoProcessorBlt failed: {error}"))?;
+        unsafe { context.CopyResource(&self.staging, &self.output) };
+        Ok(())
+    }
+
+    /// The last frame at its original size, read through the capture's own
+    /// staging texture. `None` when that one already has another size.
+    fn full_frame(
+        &self,
+        context: &ID3D11DeviceContext,
+        staging: &(ID3D11Texture2D, ID3D11Resource),
+        staging_size: SizeInt32,
+    ) -> Result<Option<BgraFrame>, String> {
+        let (width, height) = self.input_size;
+        if (staging_size.Width as u32, staging_size.Height as u32) != self.input_size {
+            return Ok(None);
+        }
+        unsafe { context.CopyResource(&staging.1, &self.input) };
+        let bgra = read_staging(context, &staging.1, width as usize, height as usize)?;
+        Ok(Some(BgraFrame {
+            bgra,
+            bytes_per_row: width as usize * 4,
+            width,
+            height,
+            capture_wall_time_us: crate::time_util::now_us(),
+            region_generation: None,
+            captured_at_100ns: self.captured_at_100ns,
+        }))
+    }
 }
 
 fn frame_output_dimensions(
@@ -2228,6 +2530,64 @@ mod tests {
             ),
             (1920, 1080)
         );
+    }
+
+    /// Runs on the machine's real GPU; the software adapter of a CI runner has
+    /// no video processor, and then there is nothing to check but the refusal.
+    #[test]
+    fn gpu_downscaler_keeps_colours_and_the_full_size_frame() {
+        let _apartment = ComApartment::enter();
+        let (device, context) = create_d3d_device().expect("D3D11 device");
+        let (width, height) = (3840u32, 1980u32);
+        let output = crate::share_video_mode::output_size(width, height).expect("4K is scaled");
+        let scaler = match GpuDownscaler::new(&device, &context, (width, height), output) {
+            Ok(scaler) => scaler,
+            Err(error) => {
+                eprintln!("gpu downscaler not available here, colours not checked: {error}");
+                return;
+            }
+        };
+        // Four flat quadrants: BGRA red, green, blue and a dark grey.
+        let colours = [[0u8, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255], [40, 40, 40, 255]];
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i as u32 % width, i as u32 / width);
+            let quadrant = usize::from(x >= width / 2) + 2 * usize::from(y >= height / 2);
+            px.copy_from_slice(&colours[quadrant]);
+        }
+        unsafe {
+            context.UpdateSubresource(&scaler.input, 0, None, pixels.as_ptr().cast(), width * 4, 0);
+        }
+        let (w, h) = (output.0 as usize, output.1 as usize);
+        let started = Instant::now();
+        let mut scaled = Vec::new();
+        for _ in 0..30 {
+            scaler.run(&context).expect("scale");
+            scaled = read_staging(&context, &scaler.staging, w, h).expect("read back");
+        }
+        let scaled_ms = started.elapsed().as_secs_f64() * 1000.0 / 30.0;
+        for (quadrant, colour) in colours.iter().enumerate() {
+            let (x, y) = (w / 4 + (quadrant % 2) * w / 2, h / 4 + (quadrant / 2) * h / 2);
+            let got = &scaled[(y * w + x) * 4..][..3];
+            for (got, want) in got.iter().zip(&colour[..3]) {
+                assert!(got.abs_diff(*want) <= 2, "quadrant {quadrant}: {got} vs {want}");
+            }
+        }
+        let size = SizeInt32 {
+            Width: width as i32,
+            Height: height as i32,
+        };
+        let staging = create_staging_texture(&device, size).expect("staging");
+        let started = Instant::now();
+        let mut full = None;
+        for _ in 0..30 {
+            full = scaler.full_frame(&context, &staging, size).expect("full frame");
+        }
+        let full_ms = started.elapsed().as_secs_f64() * 1000.0 / 30.0;
+        let full = full.expect("same size");
+        assert_eq!((full.width, full.height), (width, height));
+        assert!(full.bgra == pixels, "the kept frame must be the original");
+        eprintln!("gpu downscaler: {width}x{height} -> {w}x{h} and read back {scaled_ms:.2} ms; full-size read back {full_ms:.2} ms");
     }
 
     #[test]

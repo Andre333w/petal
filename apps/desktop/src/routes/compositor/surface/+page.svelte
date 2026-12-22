@@ -59,6 +59,7 @@
     type NetworkSnapshot,
     type PresentParticipant,
     type RemoteControlStatus,
+    type RemoteShareVideoModeChanged,
     type RemoteWindowDebugStats,
     type StreamLiveState
   } from '#lib/ipc.js';
@@ -119,6 +120,10 @@
   let remoteControlStatusMessage = $state<string | null>(null);
   let drawActive = $state(false);
   let mediaPaused = $state(false);
+  // The sharer's published value; null until known, and for a sharer without
+  // the mode. Never set optimistically: the sharer decides.
+  let videoMode = $state<boolean | null>(null);
+  let unlistenVideoMode: UnlistenFn | undefined;
   let lastFrameReceivedMs = $state<number | null>(null);
   let freshnessTimer: ReturnType<typeof setInterval> | undefined;
   let unlistenRemoteControlStatus: UnlistenFn | undefined;
@@ -653,6 +658,29 @@
     invoke(COMMANDS.compositorSetAiChatOverlayOpen, { windowId, ownerIdentity, open }).catch(() => {});
   }
 
+  async function refreshVideoMode() {
+    if (!isWindows() || !Number.isFinite(windowId) || windowId <= 0 || !ownerIdentity) return;
+    try {
+      videoMode = await invoke<boolean | null>(COMMANDS.remoteShareVideoMode, {
+        windowId,
+        ownerIdentity
+      });
+    } catch {
+      videoMode = null;
+    }
+  }
+
+  function onToggleVideoMode() {
+    if (videoMode === null) return;
+    invoke(COMMANDS.requestShareVideoMode, {
+      windowId,
+      ownerIdentity,
+      enabled: !videoMode
+    }).catch((error) => {
+      console.error(`request_share_video_mode(${windowId}) failed`, error);
+    });
+  }
+
   function onToggleDebug() {
     if (!Number.isFinite(windowId) || windowId <= 0) return;
     invoke(COMMANDS.compositorToggleDebugPanel, { windowId, ownerIdentity }).catch(() => {});
@@ -741,6 +769,17 @@
     void refreshAiChatOverlayOpen();
     void refreshAiChatLocalIdentity();
     void refreshDebugModeEnabled();
+    listen<RemoteShareVideoModeChanged>(EVENTS.remoteShareVideoModeChanged, (event) => {
+      if (event.payload.windowId !== windowId) return;
+      if (event.payload.ownerIdentity !== ownerIdentity) return;
+      videoMode = event.payload.enabled;
+    })
+      .then((unlisten) => {
+        unlistenVideoMode = unlisten;
+        // Read after listening, so a change in between is not lost.
+        return refreshVideoMode();
+      })
+      .catch(() => {});
     // Belt-and-braces: `set_debug_mode` emits this so a toggle in an already-
     // open Settings window reaches this window's Debug button live, unlike
     // `ai_chat_set_enabled` (a known, documented gap this setting fixes).
@@ -827,6 +866,8 @@
       unlistenAiChatOverlayOpenChanged = undefined;
       unlistenDebugModeChanged?.();
       unlistenDebugModeChanged = undefined;
+      unlistenVideoMode?.();
+      unlistenVideoMode = undefined;
       clearRemoteControlTimeout();
       clearRemoteControlFeedbackTimeout();
       clearInterval(freshnessTimer);
@@ -873,6 +914,8 @@
       {onOpenControlMenu}
       {onToggleDebug}
       {debugShown}
+      {videoMode}
+      {onToggleVideoMode}
       {drawActive}
       {onToggleDraw}
       {remoteControlLatency}

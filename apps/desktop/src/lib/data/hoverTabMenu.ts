@@ -75,6 +75,9 @@ export function liveStreamMenuLabel(action: LiveMenuAction, slateRemainingS: num
 export const CURSOR_IN_VIDEO_MENU_ITEM_ID = 'share-cursor-in-video';
 export const CURSOR_IN_VIDEO_MENU_ITEM_LABEL = 'Show system cursor';
 
+export const VIDEO_MODE_MENU_ITEM_ID = 'share-video-mode';
+export const VIDEO_MODE_MENU_ITEM_LABEL = 'Video mode (Full HD)';
+
 /**
  * The Windows capture choices a caller fetched for one window
  * (`share_capture_options`). `enabled` is the native feasibility answer for the
@@ -84,6 +87,8 @@ export interface WindowsCaptureMenuState {
   selectedFps: number;
   choices: ReadonlyArray<{ fps: number; enabled: boolean }>;
   cursorInVideo: boolean;
+  /** Null or absent where the target has no video mode (Petal View). */
+  videoMode?: boolean | null;
 }
 
 export type ControlMode = 'cursorPreserving' | 'fullControl';
@@ -117,6 +122,7 @@ export type HoverTabMenuEntry =
     }
   | { kind: 'debug'; id: string; text: string }
   | { kind: 'fps'; id: string; text: string; value: number; checked: boolean; enabled: boolean }
+  | { kind: 'video-mode'; id: string; text: string; checked: boolean; enabled: boolean }
   | { kind: 'cursor-in-video'; id: string; text: string; checked: boolean; enabled: boolean }
   | { kind: 'annotation'; id: string; text: string; enabled: boolean; checked: boolean }
   | { kind: 'ai-chat'; id: string; text: string; enabled: boolean; checked: boolean }
@@ -194,7 +200,19 @@ export function buildHoverTabMenuEntries(
               !shared &&
               (windowsCapture.choices.find((choice) => choice.fps === value)?.enabled ?? false)
           })
-        )
+        ),
+        // Unlike the frame rate, this one also works on a running share.
+        ...(typeof windowsCapture.videoMode === 'boolean'
+          ? [
+              {
+                kind: 'video-mode',
+                id: VIDEO_MODE_MENU_ITEM_ID,
+                text: VIDEO_MODE_MENU_ITEM_LABEL,
+                checked: windowsCapture.videoMode,
+                enabled: true
+              } satisfies HoverTabMenuEntry
+            ]
+          : [])
       ]
     : [
         { kind: 'section-label', text: QUALITY_PRIORITY_SECTION_LABEL },

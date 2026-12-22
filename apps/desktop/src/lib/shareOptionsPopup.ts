@@ -24,6 +24,8 @@ export interface ShareOptionsMenuActions {
   onFps?(fps: number): void;
   /** Flip whether the next share captures the system cursor (Windows). */
   onCursorInVideo?(enabled: boolean): void;
+  /** Switch the share to or from Full HD video mode (Windows). */
+  onVideoMode?(enabled: boolean): void;
   /** Go live, stop, or resume the live stream on this share. */
   onLiveStream?(action: LiveMenuAction): void;
 }
@@ -58,6 +60,10 @@ export function dispatchShareOptionsMenuEntry(
         : undefined;
     case 'fps':
       return entry.enabled && actions.onFps ? () => actions.onFps?.(entry.value) : undefined;
+    case 'video-mode':
+      return entry.enabled && actions.onVideoMode
+        ? () => actions.onVideoMode?.(!entry.checked)
+        : undefined;
     case 'cursor-in-video':
       return entry.enabled && actions.onCursorInVideo
         ? () => actions.onCursorInVideo?.(!entry.checked)
@@ -127,6 +133,7 @@ export async function popupShareOptionsMenu(
           });
         case 'remote-control-allowed':
         case 'share-audio':
+        case 'video-mode':
         case 'fps':
         case 'cursor-in-video':
           return CheckMenuItem.new({

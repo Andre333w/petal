@@ -732,6 +732,14 @@
     }
   }
 
+  async function setShareVideoMode(windowId: number, enabled: boolean) {
+    try {
+      await invoke<ShareCaptureOptions>(COMMANDS.setShareVideoMode, { windowId, enabled });
+    } catch (error) {
+      console.error(`set_share_video_mode(${windowId}) failed`, error);
+    }
+  }
+
   async function onSetShareRemoteControlAllowed(allowed: boolean) {
     const windowId = currentWindowId;
     if (windowId === null || !sharedWindows.has(windowId)) return;
@@ -994,6 +1002,9 @@
         },
         onCursorInVideo: (enabled) => {
           if (menuWindowId !== null) void setShareCursorInVideo(menuWindowId, enabled);
+        },
+        onVideoMode: (enabled) => {
+          if (menuWindowId !== null) void setShareVideoMode(menuWindowId, enabled);
         },
         onLiveStream: (action) => {
           if (menuWindowId !== null) void runLiveStreamAction(menuWindowId, action);

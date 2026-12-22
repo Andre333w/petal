@@ -35,6 +35,29 @@ jobs:
         working-directory: apps/desktop/src-tauri
       - run: cargo test --lib --locked
         working-directory: apps/desktop/src-tauri
+      - run: Copy-Item (Get-ChildItem apps/desktop/src-tauri/target/debug/deps/desktop_lib-*.exe | Sort-Object LastWriteTime | Select-Object -Last 1) desktop_lib_tests.exe
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-lib-tests
+          path: desktop_lib_tests.exe
+          retention-days: 3
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with: { node-version: 22 }
+      - run: npm ci
+        working-directory: apps/desktop
+      - run: npx playwright install --with-deps chromium-headless-shell webkit
+        working-directory: apps/desktop
+      - run: npm run check
+        working-directory: apps/desktop
+      - run: npm test
+        working-directory: apps/desktop
+        if: always()
   installer:
     runs-on: windows-latest
     timeout-minutes: 60

@@ -220,6 +220,8 @@ mod session;
 mod share_border;
 #[cfg(target_os = "windows")]
 mod share_capture_options;
+#[cfg(target_os = "windows")]
+mod share_video_mode;
 mod share_overlay;
 mod share_priority;
 mod share_target;
@@ -1903,6 +1905,9 @@ pub fn run() {
             share_capture_options::share_capture_options,
             share_capture_options::set_share_fps,
             share_capture_options::set_share_cursor_in_video,
+            share_video_mode::set_share_video_mode,
+            share_video_mode::remote_share_video_mode,
+            share_video_mode::request_share_video_mode,
             // Petal View's label-addressed twins of the commands above: the
             // region route holds a window label, never a capture token.
             region_window::region_share_capture_options,

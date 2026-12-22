@@ -693,4 +693,7 @@ test('the video mode button needs a published value and never guesses the state'
   assert.match(toggle, /COMMANDS\.requestShareVideoMode/);
   assert.doesNotMatch(toggle, /videoMode = /);
   assert.match(surface, /EVENTS\.remoteShareVideoModeChanged/);
+  // Debug and Open URL yield to it before the title or the window buttons do.
+  assert.match(header, /@container \(max-width: 1000px\) \{\s*\.header:has\(\.video-mode-btn\) \.debug-btn \{\s*display: none;/);
+  assert.match(header, /@container \(max-width: 900px\) \{\s*\.header:has\(\.video-mode-btn\) \.open-url-btn \{\s*display: none;/);
 });

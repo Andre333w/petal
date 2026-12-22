@@ -1510,6 +1510,22 @@
     }
   }
 
+  /* The Full HD button takes 76px of the row. With Debug, Open URL and AI chat
+     all present the title measured 24px at 900px, and at 720px Debug sat on the
+     window buttons. The two conveniences give way, as they do for a live AI
+     session above. */
+  @container (max-width: 1000px) {
+    .header:has(.video-mode-btn) .debug-btn {
+      display: none;
+    }
+  }
+
+  @container (max-width: 900px) {
+    .header:has(.video-mode-btn) .open-url-btn {
+      display: none;
+    }
+  }
+
   /* Step 1: mode segment text hidden — icons only. */
   @container (max-width: 600px) {
     .mode-switcher {

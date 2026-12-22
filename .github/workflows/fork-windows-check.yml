@@ -35,8 +35,12 @@ jobs:
         working-directory: apps/desktop/src-tauri
       - run: cargo test --lib --locked
         working-directory: apps/desktop/src-tauri
-      - run: Copy-Item (Get-ChildItem apps/desktop/src-tauri/target/debug/deps/desktop_lib-*.exe | Sort-Object LastWriteTime | Select-Object -Last 1) desktop_lib_tests.exe
+      - run: |
+          $exe = cargo test --lib --locked --no-run --message-format=json 2>$null | ForEach-Object { $_ | ConvertFrom-Json -ErrorAction SilentlyContinue } | Where-Object { $_.executable -and $_.profile.test } | Select-Object -Last 1 -ExpandProperty executable
+          Write-Host $exe
+          Copy-Item $exe $env:GITHUB_WORKSPACE\desktop_lib_tests.exe -ErrorAction Stop
         shell: pwsh
+        working-directory: apps/desktop/src-tauri
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-lib-tests

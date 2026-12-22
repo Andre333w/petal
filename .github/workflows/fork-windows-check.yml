@@ -5,6 +5,20 @@ on:
 permissions:
   contents: read
 jobs:
+  kernels:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env: { RUSTFLAGS: "-C target-feature=+crt-static" }
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: rustfmt }
+      - run: cargo test --release -- --nocapture --test-threads 1
+        working-directory: .github/kernel-bench
+      - run: cargo run --release
+        working-directory: .github/kernel-bench
+      - run: rustfmt --edition 2021 --check --config skip_children=true apps/desktop/src-tauri/src/color_rows.rs apps/desktop/src-tauri/src/video_color.rs
+        continue-on-error: true
   tests:
     runs-on: windows-latest
     timeout-minutes: 60

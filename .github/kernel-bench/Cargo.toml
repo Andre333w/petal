@@ -1,0 +1,8 @@
+[package]
+name = "kernel-bench"
+version = "0.0.0"
+edition = "2021"
+build = "build.rs"
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+[workspace]

@@ -148,6 +148,8 @@ export const COMMANDS = {
   remoteControlRequestEscalation: 'remote_control_request_escalation',
   remoteClipboardCopy: 'remote_clipboard_copy',
   remoteClipboardPaste: 'remote_clipboard_paste',
+  remoteFileDropSend: 'remote_file_drop_send',
+  remoteControlAnswerFileDrop: 'remote_control_answer_file_drop',
   remoteControlSend: 'remote_control_send',
   remoteControlSetActive: 'remote_control_set_active',
   renameRoom: 'rename_room',
@@ -201,6 +203,11 @@ export const COMMANDS = {
   setShareControlMode: 'set_share_control_mode',
   setShareRemoteControlAllowed: 'set_share_remote_control_allowed',
   shareRemoteControlAllowed: 'share_remote_control_allowed',
+  setShareFreeFileTransfer: 'set_share_free_file_transfer',
+  shareFreeFileTransfer: 'share_free_file_transfer',
+  freeFileTransferSummary: 'free_file_transfer_summary',
+  setAllSharesFreeFileTransfer: 'set_all_shares_free_file_transfer',
+  setRegionFreeFileTransfer: 'set_region_free_file_transfer',
   sharedWindowIds: 'shared_window_ids',
   startTestCockpit: 'start_test_cockpit',
   startCameraPublish: 'start_camera_publish_command',
@@ -329,11 +336,15 @@ export const EVENTS = {
   regionViewOptionsChanged: 'region-view-options-changed',
   regionControlStateChanged: 'region-control-state-changed',
   remoteControlStatus: 'remote-control-status',
+  remoteFileTransferStatus: 'remote-file-transfer-status',
+  remoteFileDrop: 'remote-file-drop',
   /** Sharer-side consent prompt. The discriminated payload's `kind` is
    * `control` for a parked control request or `fullControlEscalation` for a
    * Windows mode escalation. Both are rendered by the same non-activating
    * control-consent panel and never auto-approve. */
   controlConsentRequested: 'control-consent-requested',
+  /** The host no longer needs an answer to a file prompt (its offer is gone). */
+  controlConsentWithdrawn: 'control-consent-withdrawn',
   /**
    * A REMOTE peer started sharing a window (#679) -- emitted from
    * `transport::subscriber` right after `compositor::ensure_window`
@@ -351,6 +362,7 @@ export const EVENTS = {
   roomUpdated: 'room-updated',
   shareError: 'share-error',
   shareStateChanged: 'share-state-changed',
+  shareFreeFileTransferChanged: 'share-free-file-transfer-changed',
   /** The room's live-stream state changed (`petal.live`). */
   streamLiveChanged: 'stream-live-changed',
   /** Our own client-mode stream: phase and stats, about once a second. */
@@ -1037,6 +1049,18 @@ export interface ShareStateChanged {
   shared: boolean;
 }
 
+/** Free file transfer was switched for one live share, from any control. */
+export interface ShareFreeFileTransferChanged {
+  windowId: number;
+  enabled: boolean;
+}
+
+/** Our own live shares, and how many of them have free file transfer on. */
+export interface FreeFileTransferSummary {
+  shared: number;
+  enabled: number;
+}
+
 /** Consent and outcome for one exact active-share incarnation. */
 export interface ShareAudioState {
   windowId: number;
@@ -1085,6 +1109,8 @@ export interface RegionViewOptionsState {
   audioEnabled: boolean;
   audioAvailable: boolean;
   audioError: string | null;
+  /** Free file transfer of this share; null where the host has no such mode. */
+  freeFileTransfer: boolean | null;
 }
 
 export interface RegionViewOptionsChanged {
@@ -1281,7 +1307,60 @@ export type ControlConsentRequestedEvent =
       controllerName: string;
       windowTitle?: string;
       timeoutMs: number;
+    }
+  | {
+      /** One prompt for a whole batch of dropped files (file transfer, stage 1). */
+      kind: 'fileDrop';
+      windowId: number;
+      controllerId: string;
+      controllerName: string;
+      windowTitle?: string;
+      timeoutMs: number;
+      operationId: string;
+      /** Shown to the sharer only; never logged. */
+      files: { name: string; size: number }[];
+      /** Folder the files will be saved to (the sharer's own machine; never logged). */
+      destination?: string;
+    }
+  | {
+      /** One prompt per offer, at the controller's first local paste of the sharer's files it copied remotely (feature 2). */
+      kind: 'filePull';
+      windowId: number;
+      controllerId: string;
+      controllerName: string;
+      windowTitle?: string;
+      timeoutMs: number;
+      operationId: string;
+      /** Shown to the sharer only; never logged. */
+      files: { name: string; size: number }[];
     };
+
+/** Payload of `remote-file-drop` (windows_compositor.rs): local paths plus the
+ * drop point normalized to the control overlay (= the remote video), 0..1. */
+export type RemoteFileDropEvent = { paths: string[]; x?: number; y?: number };
+
+/** Mirrors `remote_control::file_drop::FileDropStatus`. Counts and closed
+ * reason codes only -- never names or paths. */
+export type RemoteFileTransferStatus = {
+  role: 'viewer' | 'host';
+  windowId: number;
+  peerIdentity: string;
+  operationId: string;
+  status:
+    | 'awaitingConsent'
+    | 'sending'
+    | 'sent'
+    | 'receiving'
+    | 'saved'
+    | 'partial'
+    | 'denied'
+    | 'pullDenied'
+    | 'failed';
+  fileCount: number;
+  reason?: string;
+  /** Viewer, from the host's per-file results: how many files the batch had. */
+  totalCount?: number;
+};
 
 
 /** Mirrors `remote_control::RemoteControlDraft` (src-tauri/src/remote_control.rs). */
@@ -1937,6 +2016,16 @@ export interface CommandArgs {
   [COMMANDS.remoteControlRequestTimedOut]: { windowId: number; ownerIdentity?: string };
   [COMMANDS.remoteClipboardCopy]: { windowId: number; ownerIdentity?: string; grantToken?: string };
   [COMMANDS.remoteClipboardPaste]: { windowId: number; ownerIdentity?: string; grantToken?: string };
+  [COMMANDS.remoteFileDropSend]: {
+    windowId: number;
+    ownerIdentity?: string;
+    grantToken?: string;
+    paths: string[];
+    /** Drop point normalized to the remote video, 0..1; absent = Downloads/Petal. */
+    x?: number;
+    y?: number;
+  };
+  [COMMANDS.remoteControlAnswerFileDrop]: { operationId: string; approve: boolean };
   // #905: date range for the export -- omitted/undefined defaults to the
   // last 2 days server-side; 0 means "all logs, no filtering". See
   // `logging::export_logs`'s doc comment (apps/desktop/src-tauri).
@@ -2012,6 +2101,10 @@ export interface CommandArgs {
   [COMMANDS.setShareControlMode]: { windowId: number; controlMode?: string };
   [COMMANDS.setShareRemoteControlAllowed]: { windowId: number; allowed: boolean };
   [COMMANDS.shareRemoteControlAllowed]: { windowId: number };
+  [COMMANDS.setShareFreeFileTransfer]: { windowId: number; enabled: boolean };
+  [COMMANDS.shareFreeFileTransfer]: { windowId: number };
+  [COMMANDS.setAllSharesFreeFileTransfer]: { enabled: boolean };
+  [COMMANDS.setRegionFreeFileTransfer]: { windowLabel: string; enabled: boolean };
   [COMMANDS.shareAudioState]: { windowId: number };
   [COMMANDS.shareCaptureOptions]: { windowId: number };
   [COMMANDS.setShareFps]: { windowId: number; fps: number };
@@ -2149,7 +2242,16 @@ export interface CommandReturns {
   [COMMANDS.remoteControlAllowed]: boolean;
   [COMMANDS.remoteControlPolicy]: RemoteControlPolicy;
   [COMMANDS.remoteClipboardCopy]: void;
-  [COMMANDS.remoteClipboardPaste]: void;
+  /** false: the clipboard holds files copied from this same share, so the
+   *  paste is the host's own; the overlay sends Ctrl+V as ordinary keys. */
+  [COMMANDS.remoteClipboardPaste]: boolean;
+  [COMMANDS.remoteFileDropSend]: string;
+  [COMMANDS.remoteControlAnswerFileDrop]: boolean;
+  [COMMANDS.setShareFreeFileTransfer]: boolean;
+  [COMMANDS.shareFreeFileTransfer]: boolean;
+  [COMMANDS.freeFileTransferSummary]: FreeFileTransferSummary | null;
+  [COMMANDS.setAllSharesFreeFileTransfer]: FreeFileTransferSummary | null;
+  [COMMANDS.setRegionFreeFileTransfer]: RegionViewOptionsState;
   [COMMANDS.remoteControlAnswerConsent]: boolean;
   [COMMANDS.remoteControlSetActive]: boolean;
   [COMMANDS.regionPlacementActive]: boolean;
@@ -2237,12 +2339,14 @@ export interface EventPayloads {
   [EVENTS.regionViewOptionsChanged]: RegionViewOptionsChanged;
   [EVENTS.regionControlStateChanged]: RegionControlStateChanged;
   [EVENTS.controlConsentRequested]: ControlConsentRequestedEvent;
+  [EVENTS.controlConsentWithdrawn]: { operationId: string };
   [EVENTS.remoteControlStatus]: RemoteControlStatus;
   [EVENTS.remoteShareStarted]: RemoteShareStartedEvent;
   [EVENTS.resilienceEvent]: ResilienceEvent;
   [EVENTS.roomLeft]: RoomLeftEvent;
   [EVENTS.shareError]: ShareErrorPayload;
   [EVENTS.shareStateChanged]: ShareStateChanged;
+  [EVENTS.shareFreeFileTransferChanged]: ShareFreeFileTransferChanged;
   [EVENTS.shareAudioStateChanged]: ShareAudioState;
   [EVENTS.shareControlModeChanged]: ShareControlModeChanged;
   [EVENTS.sharePickerChanged]: void;

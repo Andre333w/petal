@@ -26,6 +26,8 @@
   import { fade } from 'svelte/transition';
   import ParticipantTile from './ParticipantTile.svelte';
   import ControlButton, { type ControlIcon } from './ControlButton.svelte';
+  import FreeTransferButton from './FreeTransferButton.svelte';
+  import { freeTransferLabel } from '#lib/fileTransfer.js';
   import MediaSplitControl from './MediaSplitControl.svelte';
   import { computeGalleryLayoutPreferringLines } from '@petal/shared/logic/galleryGeometry';
   import { CAMERA_TILE_ASPECT_RANGE } from '@petal/shared/logic/cameraCrop';
@@ -44,7 +46,7 @@
   import { installDismissibleLayer } from '@petal/shared/ui/dismissibleLayer';
   import { tileLayoutDuration, tileTransitionDuration, uniformTileFlip, uniformTileFlipInFlight } from '#lib/motion.js';
   import { stepFitLadder } from '#lib/meeting/fitLadder.js';
-  import type { DrawUpdate } from '#lib/ipc.js';
+  import type { DrawUpdate, FreeFileTransferSummary } from '#lib/ipc.js';
 
   export interface GalleryParticipant {
     /** Stable participant identity when the real route has one. Falls back to
@@ -121,6 +123,10 @@
      * MeetingChrome slots its large↔small view switcher here (issue #1) so it
      * genuinely sits top-right of the gallery instead of floating over it. */
     topbarAction?: Snippet;
+    /** Free file transfer over our own live shares (sharer side, Windows).
+     * Null or nothing shared = no control. */
+    freeTransfer?: FreeFileTransferSummary | null;
+    onFreeTransferToggle?: (enabled: boolean) => void;
     /** Meeting chat (plugins/README.md §2.7, a host surface): the drawer's
      * open state drives the toggle; unread is the badge while it is closed. */
     chatOpen?: boolean;
@@ -180,6 +186,8 @@
     /** Mirrors the open menu kind for the matching caret's aria-expanded. */
     deviceMenuKind = null,
     topbarAction,
+    freeTransfer = null,
+    onFreeTransferToggle,
     chatOpen = false,
     chatUnread = 0,
     sidePanel,
@@ -381,6 +389,8 @@
   /** Below this width (or on the rail) the tiles take the window's edges:
    * smaller padding and gaps, so a column of faces is mostly faces. */
   const COMPACT_WINDOW_BELOW_WIDTH = 620;
+  /** Below this the top bar keeps only the amber icon, so the room name fits. */
+  const FREE_TRANSFER_LABEL_MIN_WIDTH = 560;
   const COMPACT_TILE_GAP_PX = 8;
   const compactWindow = $derived(
     railControls || (galleryWidth > 0 && galleryWidth < COMPACT_WINDOW_BELOW_WIDTH)
@@ -982,6 +992,18 @@
       </span>
     </div>
     <div class="topbar-right">
+      <!-- Sharer only, and only while something is shared. Amber and labelled
+           while files move without asking. -->
+      {#if freeTransfer && freeTransfer.shared > 0}
+        <div class="topbar-control-cell free-transfer-cell">
+          <FreeTransferButton
+            summary={freeTransfer}
+            iconOnly={galleryWidth > 0 && galleryWidth < FREE_TRANSFER_LABEL_MIN_WIDTH}
+            onToggle={onFreeTransferToggle}
+          />
+          <span class="topbar-tooltip" aria-hidden="true">{freeTransferLabel(freeTransfer)}</span>
+        </div>
+      {/if}
       <div class="topbar-control-cell layout-picker-cell">
         <!-- Layout picker (#204): grid, a stacked vertical column, and
              spotlight as three simultaneous destinations — not a two-way
@@ -1725,7 +1747,8 @@
     transform: translate(0, 0);
   }
 
-  .topbar-control-cell.layout-picker-cell {
+  .topbar-control-cell.layout-picker-cell,
+  .topbar-control-cell.free-transfer-cell {
     width: auto;
   }
 

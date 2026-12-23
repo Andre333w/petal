@@ -201,7 +201,11 @@ fn thread_main(rx: Receiver<Command>, ready: Sender<Option<u32>>) {
             last_poll = Instant::now();
             if let Some(ours) = current.as_ref() {
                 let taken_over = !is_current(&ours.data);
-                if taken_over || !file_pull::controller_offer_alive(&ours.offer_id) {
+                // Something else was copied while a paste of ours is running:
+                // the paste target still reads our object, so let it finish.
+                if (taken_over && !file_pull::controller_offer_in_use(&ours.offer_id))
+                    || !file_pull::controller_offer_alive(&ours.offer_id)
+                {
                     let ours = current.take().expect("checked above");
                     log::info!(
                         "file-transfer: file clipboard ended ({})",

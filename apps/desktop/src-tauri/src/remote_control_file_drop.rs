@@ -596,7 +596,7 @@ pub(crate) fn on_stream_opened(
                     return;
                 };
                 if generation.is_current() {
-                    super::file_pull::host_on_revoke(&sender_identity, &body);
+                    super::file_pull::host_on_revoke(&app, &sender_identity, &body);
                 }
             }
             StreamMeta::File {
@@ -1733,6 +1733,7 @@ pub(super) fn known_reason(reason: Option<&str>) -> &'static str {
         Some("duplicate-name") => "duplicate-name",
         Some("not-a-file") => "not-a-file",
         Some("cancelled") => "cancelled",
+        Some("busy") => "busy",
         Some(code) if code.starts_with("name-") => "bad-name",
         _ => "refused",
     }

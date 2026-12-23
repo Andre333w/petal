@@ -37,7 +37,7 @@ use super::file_drop::{
 };
 use super::*;
 use crate::remote_file_lazy::{
-    Consent, ControllerOffers, FetchBody, FetchDecision, HostOffer, HostOffers, RevokeBody, SlotMsg,
+    ActiveSends, BeginSend, Consent, ControllerOffers, FetchBody, FetchDecision, HostOffer, HostOffers, RevokeBody, SlotMsg,
 };
 #[cfg(target_os = "windows")]
 use crate::remote_file_lazy::{ControllerOffer, SLOT_QUEUE_CHUNKS};
@@ -130,8 +130,7 @@ fn take_expected_pull(
 /// Room left / all grants dropped: forget every offer on both sides.
 pub(crate) fn clear_all() {
     host_offers().lock_unpoisoned().clear();
-    flow_pulls().lock_unpoisoned().clear();
-    cancelled_sends().lock_unpoisoned().clear();
+    active_sends().lock_unpoisoned().cancel(|_| true);
     expected_pulls().lock_unpoisoned().clear();
     let slots = controller_offers().lock_unpoisoned().clear(None);
     fail_slots(slots, "offer-expired");
@@ -144,6 +143,9 @@ pub(crate) fn clear_for_controller(controller_id: &str) {
     host_offers()
         .lock_unpoisoned()
         .clear_controller(controller_id);
+    active_sends()
+        .lock_unpoisoned()
+        .cancel(|(controller, _, _)| controller == controller_id);
 }
 
 fn fail_slots(slots: Vec<SlotTx>, code: &'static str) {
@@ -186,6 +188,11 @@ pub(crate) fn host_offer_pull(
         refuse("not-authorized");
         return;
     }
+    // Before touching the disk: a selection of thousands is refused at once.
+    if paths.len() > rft::MAX_FILES_PER_REQUEST {
+        refuse(rft::FileTransferError::TooManyFiles.code());
+        return;
+    }
     let mut files = Vec::with_capacity(paths.len());
     for path in &paths {
         let Ok(meta) = std::fs::metadata(path) else {
@@ -223,7 +230,8 @@ pub(crate) fn host_offer_pull(
             grant_token: grant_token.to_string(),
             paths,
             files: request.files.clone(),
-            created: now,
+            last_used: now,
+            flow: false,
             consent: Consent::NotAsked,
             waiting: Vec::new(),
         },
@@ -231,9 +239,8 @@ pub(crate) fn host_offer_pull(
     );
     if let Some(old) = replaced {
         // A question still open for the older offer is moot.
-        file_drop::pending()
-            .lock_unpoisoned()
-            .retain(|_, p| !(p.sender == controller_id && p.peer_operation_id == old));
+        withdraw_question(app, controller_id, &old);
+        cancel_offer_sends(controller_id, &old);
     }
     log::info!(
         "file-transfer: kept an offer of {} file(s) from window {window_id}; manifest sent, nobody asked yet",
@@ -326,19 +333,6 @@ pub(super) fn host_on_fetch(
         index,
         flow,
     } = fetch;
-    // Remember whether this controller acknowledges what it reads, for this
-    // fetch and for the ones queued behind the question.
-    {
-        let mut set = flow_pulls().lock_unpoisoned();
-        let key = (sender.to_string(), operation_id.clone());
-        if flow == Some(file_drop::FLOW_VERSION) {
-            if set.len() < 1024 {
-                set.insert(key);
-            }
-        } else {
-            set.remove(&key);
-        }
-    }
     let refuse = |reason: &'static str| {
         log::info!("file-transfer: fetch for window {window_id} refused: {reason}");
         let app = app.clone();
@@ -367,14 +361,20 @@ pub(super) fn host_on_fetch(
             // Free transfer was turned off: what it let through unasked asks now.
             offers.end_consent_without_question(&operation_id);
         }
-        offers.fetch(
+        let decision = offers.fetch(
             &operation_id,
             sender,
             window_id,
             &grant_token,
             index,
             Instant::now(),
-        )
+        );
+        // Remember whether this controller acknowledges what it reads, for
+        // this fetch and for the ones queued behind the question.
+        if !matches!(decision, FetchDecision::Refuse(_)) {
+            offers.set_flow(&operation_id, sender, flow == Some(file_drop::FLOW_VERSION));
+        }
+        decision
     };
     match decision {
         FetchDecision::Send { path, size } => {
@@ -479,13 +479,36 @@ fn spawn_send(
     let controller_id = controller_id.to_string();
     let grant_token = grant_token.to_string();
     let operation_id = operation_id.to_string();
-    // A new read of this file starts clean, whatever an older paste cancelled.
     let key = (controller_id.clone(), operation_id.clone(), index);
-    cancelled_sends().lock_unpoisoned().remove(&key);
-    let flow = flow_pulls()
+    let flow = host_offers()
         .lock_unpoisoned()
-        .contains(&(controller_id.clone(), operation_id.clone()));
+        .flow(&operation_id, &controller_id);
     tauri::async_runtime::spawn(async move {
+        // One send per file at a time. A paste that was cancelled and started
+        // again waits for the old send to notice (within GRANT_RECHECK).
+        let give_up = Instant::now() + SEND_STOP_WAIT;
+        let cancelled = loop {
+            let begin = active_sends().lock_unpoisoned().begin(&key);
+            match begin {
+                BeginSend::Started(cancelled) => break cancelled,
+                BeginSend::Stopping if Instant::now() < give_up => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                BeginSend::Stopping | BeginSend::Busy => {
+                    log::info!("file-transfer: file {index} of an offer is already being sent");
+                    let _ = file_drop::send_answer_for(
+                        &app,
+                        &controller_id,
+                        &operation_id,
+                        false,
+                        Some("busy"),
+                        Some(index),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        };
         let result = file_drop::send_file_stream(
             &app,
             &controller_id,
@@ -495,19 +518,26 @@ fn spawn_send(
             &path,
             size,
             &|| {
+                // A file on its way keeps the offer alive for the next one.
+                host_offers()
+                    .lock_unpoisoned()
+                    .touch(&operation_id, &controller_id, Instant::now());
                 still_allowed(&app, &controller_id, window_id, &grant_token).or_else(|| {
-                    cancelled_sends()
-                        .lock_unpoisoned()
-                        .contains(&key)
+                    cancelled
+                        .load(std::sync::atomic::Ordering::Relaxed)
                         .then_some("cancelled")
                 })
             },
             flow,
         )
         .await;
-        cancelled_sends().lock_unpoisoned().remove(&key);
+        active_sends().lock_unpoisoned().end(&key);
         if let Err(reason) = result {
             log::info!("file-transfer: sending file {index} of an offer failed: {reason}");
+            if reason == "cancelled" {
+                // Nobody waits for this answer, and it could hit a new read.
+                return;
+            }
             let _ = file_drop::send_answer_for(
                 &app,
                 &controller_id,
@@ -521,16 +551,41 @@ fn spawn_send(
     });
 }
 
-/// Offers whose controller speaks flow control: (controller, offer).
-fn flow_pulls() -> &'static Mutex<std::collections::HashSet<(String, String)>> {
-    static M: OnceLock<Mutex<std::collections::HashSet<(String, String)>>> = OnceLock::new();
-    M.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+/// How long a new read waits for a cancelled send of the same file to stop.
+const SEND_STOP_WAIT: Duration = Duration::from_secs(3);
+
+fn active_sends() -> &'static Mutex<ActiveSends> {
+    static M: OnceLock<Mutex<ActiveSends>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(ActiveSends::default()))
 }
 
-/// Pulled files whose paste let go before the end: (controller, offer, index).
-fn cancelled_sends() -> &'static Mutex<std::collections::HashSet<(String, String, usize)>> {
-    static M: OnceLock<Mutex<std::collections::HashSet<(String, String, usize)>>> = OnceLock::new();
-    M.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+fn cancel_offer_sends(controller_id: &str, operation_id: &str) {
+    active_sends()
+        .lock_unpoisoned()
+        .cancel(|(controller, operation, _)| {
+            controller == controller_id && operation == operation_id
+        });
+}
+
+/// The offer is gone while its question is still on the sharer's screen: forget
+/// the question and take the prompt down.
+fn withdraw_question(app: &AppHandle, controller_id: &str, operation_id: &str) {
+    let mut withdrawn = Vec::new();
+    file_drop::pending().lock_unpoisoned().retain(|consent_id, p| {
+        let ours = p.sender == controller_id
+            && p.peer_operation_id == operation_id
+            && matches!(p.kind, PendingKind::Pull);
+        if ours {
+            withdrawn.push(consent_id.clone());
+        }
+        !ours
+    });
+    for consent_id in withdrawn {
+        let _ = app.emit(
+            "control-consent-withdrawn",
+            serde_json::json!({ "operationId": consent_id }),
+        );
+    }
 }
 
 /// Host: the controller's paste let go of a file; its stream stops.
@@ -541,14 +596,16 @@ pub(super) fn host_on_cancel(sender: &str, body: &[u8]) {
     if !rft::operation_id_is_valid(&cancel.operation_id) {
         return;
     }
-    let mut set = cancelled_sends().lock_unpoisoned();
-    if set.len() < 1024 {
-        set.insert((sender.to_string(), cancel.operation_id, cancel.index));
-    }
+    // Behind the question: just leave the queue. Already going out: stop it.
+    host_offers()
+        .lock_unpoisoned()
+        .cancel_waiting(&cancel.operation_id, sender, cancel.index);
+    let key = (sender.to_string(), cancel.operation_id, cancel.index);
+    active_sends().lock_unpoisoned().cancel(|k| *k == key);
 }
 
 /// May a pulled file still flow to this controller? Revoking control (or the
-/// controller leaving, or the offer being forgotten) stops a file in flight.
+/// controller leaving) stops a file in flight.
 fn still_allowed(
     app: &AppHandle,
     controller_id: &str,
@@ -655,7 +712,7 @@ pub(super) async fn host_answer(
 }
 
 /// Host: the controller's clipboard no longer holds the offer.
-pub(super) fn host_on_revoke(sender: &str, body: &[u8]) {
+pub(super) fn host_on_revoke(app: &AppHandle, sender: &str, body: &[u8]) {
     let Ok(revoke) = serde_json::from_slice::<RevokeBody>(body) else {
         return;
     };
@@ -663,9 +720,8 @@ pub(super) fn host_on_revoke(sender: &str, body: &[u8]) {
         .lock_unpoisoned()
         .revoke(&revoke.operation_id, sender)
     {
-        file_drop::pending()
-            .lock_unpoisoned()
-            .retain(|_, p| !(p.sender == sender && p.peer_operation_id == revoke.operation_id));
+        withdraw_question(app, sender, &revoke.operation_id);
+        cancel_offer_sends(sender, &revoke.operation_id);
         log::info!("file-transfer: offer revoked by its controller");
     }
 }
@@ -714,7 +770,7 @@ pub(super) async fn viewer_on_offer(
             window_id,
             grant_token: grant_token.clone(),
             files: request.files.clone(),
-            created: Instant::now(),
+            last_used: Instant::now(),
         });
         fail_slots(dropped, "offer-expired");
         match crate::windows_file_clipboard::publish(
@@ -809,6 +865,14 @@ pub(crate) fn controller_offer_alive(operation_id: &str) -> bool {
         .current(Instant::now())
         .filter(|o| o.operation_id == operation_id)
         .is_some_and(|o| remote_window_exists(&o.owner, o.window_id))
+}
+
+/// Is a paste of this offer still running, whatever the clipboard holds now?
+#[cfg(target_os = "windows")]
+pub(crate) fn controller_offer_in_use(operation_id: &str) -> bool {
+    controller_offers()
+        .lock_unpoisoned()
+        .in_use(operation_id, Instant::now())
 }
 
 /// A local paste reads file `index`: register the waiting read and ask the host
@@ -968,6 +1032,9 @@ pub(super) async fn on_pull_file(
                 handed += chunk.len() as u64;
                 if handed - acked >= file_drop::FLOW_ACK_EVERY || handed == declared {
                     acked = handed;
+                    controller_offers()
+                        .lock_unpoisoned()
+                        .note_read(&operation_id, Instant::now());
                     file_drop::send_ack(app, sender, &operation_id, index, handed);
                 }
             }

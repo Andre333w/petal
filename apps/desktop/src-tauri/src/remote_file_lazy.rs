@@ -19,18 +19,25 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::remote_file_transfer::{self as rft, DropFile, FileTransferError};
 
-/// How long the host keeps a copied-files offer (its local paths) alive.
+/// How long an offer (the host's local paths, the controller's manifest) stays
+/// alive without any use. Counted from the last read of any of its files, so a
+/// long paste never expires under way.
 pub(crate) const HOST_OFFER_TTL: Duration = Duration::from_secs(10 * 60);
 /// Consent (30 s) plus the first chunk: how long the first read of a file waits.
 pub(crate) const FIRST_CHUNK_WAIT: Duration = Duration::from_secs(60);
 /// Once bytes flow, a stream may stall this long between chunks.
 pub(crate) const IDLE_WAIT: Duration = Duration::from_secs(30);
+/// After the clipboard moved on, a paste that read from the offer this recently
+/// is still running (Explorer keeps our object between files).
+pub(crate) const PASTE_LINGER: Duration = Duration::from_secs(30);
 /// Chunks buffered between the network and the paste target (backpressure).
 pub(crate) const SLOT_QUEUE_CHUNKS: usize = 8;
 
@@ -123,7 +130,10 @@ pub(crate) struct HostOffer {
     pub(crate) grant_token: String,
     pub(crate) paths: Vec<PathBuf>,
     pub(crate) files: Vec<DropFile>,
-    pub(crate) created: Instant,
+    /// The Copy, or the last time a file of the offer was read.
+    pub(crate) last_used: Instant,
+    /// The controller acknowledges what it reads (from its latest fetch).
+    pub(crate) flow: bool,
     pub(crate) consent: Consent,
     /// Indices fetched while the one question is still open.
     pub(crate) waiting: Vec<usize>,
@@ -154,7 +164,7 @@ pub(crate) struct HostOffers {
 impl HostOffers {
     fn purge(&mut self, now: Instant) {
         self.by_controller
-            .retain(|_, o| now.saturating_duration_since(o.created) < HOST_OFFER_TTL);
+            .retain(|_, o| now.saturating_duration_since(o.last_used) < HOST_OFFER_TTL);
     }
 
     /// Store a fresh offer; returns the operation id it replaced, if any.
@@ -187,6 +197,7 @@ impl HostOffers {
         let (Some(path), Some(file)) = (offer.paths.get(index), offer.files.get(index)) else {
             return FetchDecision::Refuse("unknown-file");
         };
+        offer.last_used = now;
         match offer.consent {
             Consent::Denied => FetchDecision::Refuse("consent-denied"),
             Consent::Granted | Consent::GrantedWithoutQuestion => FetchDecision::Send {
@@ -207,6 +218,39 @@ impl HostOffers {
                 }
             }
         }
+    }
+
+    /// A file of the offer is being read: keep the offer alive.
+    pub(crate) fn touch(&mut self, operation_id: &str, controller: &str, now: Instant) {
+        if let Some(offer) = self.owned(operation_id, controller) {
+            offer.last_used = now;
+        }
+    }
+
+    /// Does the controller of this offer speak flow control?
+    pub(crate) fn set_flow(&mut self, operation_id: &str, controller: &str, flow: bool) {
+        if let Some(offer) = self.owned(operation_id, controller) {
+            offer.flow = flow;
+        }
+    }
+
+    pub(crate) fn flow(&self, operation_id: &str, controller: &str) -> bool {
+        self.by_controller
+            .get(controller)
+            .is_some_and(|o| o.operation_id == operation_id && o.flow)
+    }
+
+    /// The paste let go of a file while the question was still open.
+    pub(crate) fn cancel_waiting(&mut self, operation_id: &str, controller: &str, index: usize) {
+        if let Some(offer) = self.owned(operation_id, controller) {
+            offer.waiting.retain(|i| *i != index);
+        }
+    }
+
+    fn owned(&mut self, operation_id: &str, controller: &str) -> Option<&mut HostOffer> {
+        self.by_controller
+            .get_mut(controller)
+            .filter(|o| o.operation_id == operation_id)
     }
 
     /// The user allowed the offer: returns what the queued fetches need sent.
@@ -297,6 +341,56 @@ impl HostOffers {
     }
 }
 
+// ------------------------------------------------------------ host sends
+
+/// One file of one offer to one controller: (controller, offer, index).
+pub(crate) type SendKey = (String, String, usize);
+
+#[derive(Debug)]
+pub(crate) enum BeginSend {
+    /// Nothing else sends this file; stop once the flag is set.
+    Started(Arc<AtomicBool>),
+    /// A cancelled send of the same file has not stopped yet: try again soon.
+    Stopping,
+    /// The same file is already on its way to this controller.
+    Busy,
+}
+
+/// Pulled files on their way out. Acknowledgements and cancels name a file,
+/// not a send, so there is never more than one send of the same file at once.
+#[derive(Debug, Default)]
+pub(crate) struct ActiveSends {
+    by_file: HashMap<SendKey, Arc<AtomicBool>>,
+}
+
+impl ActiveSends {
+    pub(crate) fn begin(&mut self, key: &SendKey) -> BeginSend {
+        match self.by_file.get(key) {
+            Some(cancelled) if cancelled.load(Ordering::Relaxed) => BeginSend::Stopping,
+            Some(_) => BeginSend::Busy,
+            None => {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                self.by_file.insert(key.clone(), cancelled.clone());
+                BeginSend::Started(cancelled)
+            }
+        }
+    }
+
+    pub(crate) fn end(&mut self, key: &SendKey) {
+        self.by_file.remove(key);
+    }
+
+    /// Stop every send `which` picks; true if there was one.
+    pub(crate) fn cancel(&self, which: impl Fn(&SendKey) -> bool) -> bool {
+        let mut any = false;
+        for (_, cancelled) in self.by_file.iter().filter(|(key, _)| which(key)) {
+            cancelled.store(true, Ordering::Relaxed);
+            any = true;
+        }
+        any
+    }
+}
+
 // ------------------------------------------------------ controller offer + slots
 
 /// The manifest this controller published on its clipboard.
@@ -307,7 +401,8 @@ pub(crate) struct ControllerOffer {
     pub(crate) window_id: u32,
     pub(crate) grant_token: String,
     pub(crate) files: Vec<DropFile>,
-    pub(crate) created: Instant,
+    /// The Copy, or the last time a file of the offer was read.
+    pub(crate) last_used: Instant,
 }
 
 /// The controller's current offer and the reads waiting for file bytes.
@@ -316,6 +411,8 @@ pub(crate) struct ControllerOffer {
 pub(crate) struct ControllerOffers<T> {
     current: Option<ControllerOffer>,
     slots: HashMap<usize, T>,
+    /// Last time a paste read from the current offer; None until one does.
+    last_read: Option<Instant>,
 }
 
 impl<T> Default for ControllerOffers<T> {
@@ -323,6 +420,7 @@ impl<T> Default for ControllerOffers<T> {
         Self {
             current: None,
             slots: HashMap::new(),
+            last_read: None,
         }
     }
 }
@@ -332,13 +430,32 @@ impl<T> ControllerOffers<T> {
     /// returned so they can be failed.
     pub(crate) fn set(&mut self, offer: ControllerOffer) -> Vec<T> {
         self.current = Some(offer);
+        self.last_read = None;
         self.slots.drain().map(|(_, t)| t).collect()
     }
 
     pub(crate) fn current(&self, now: Instant) -> Option<&ControllerOffer> {
         self.current
             .as_ref()
-            .filter(|o| now.saturating_duration_since(o.created) < HOST_OFFER_TTL)
+            .filter(|o| now.saturating_duration_since(o.last_used) < HOST_OFFER_TTL)
+    }
+
+    /// A paste is reading a file of this offer: keep the offer alive.
+    pub(crate) fn note_read(&mut self, operation_id: &str, now: Instant) {
+        if let Some(offer) = self.current.as_mut().filter(|o| o.operation_id == operation_id) {
+            offer.last_used = now;
+            self.last_read = Some(now);
+        }
+    }
+
+    /// Is a paste of this offer still running? (A read is waiting, or one
+    /// happened within [PASTE_LINGER].)
+    pub(crate) fn in_use(&self, operation_id: &str, now: Instant) -> bool {
+        self.current.as_ref().is_some_and(|o| o.operation_id == operation_id)
+            && (!self.slots.is_empty()
+                || self
+                    .last_read
+                    .is_some_and(|at| now.saturating_duration_since(at) < PASTE_LINGER))
     }
 
     /// Register a read of file `index`; one read per file at a time.
@@ -361,6 +478,7 @@ impl<T> ControllerOffers<T> {
             return Err("busy");
         }
         self.slots.insert(index, sink);
+        self.note_read(operation_id, now);
         Ok(offer)
     }
 
@@ -498,6 +616,8 @@ pub(crate) struct FetchStream<S: ChunkSource> {
     chunk: Vec<u8>,
     chunk_off: usize,
     started: bool,
+    /// Our own request is out: there is something to cancel.
+    requested: bool,
     first_wait: Duration,
     idle_wait: Duration,
     failed: Option<ReadFailure>,
@@ -522,6 +642,7 @@ impl<S: ChunkSource> FetchStream<S> {
             chunk: Vec::new(),
             chunk_off: 0,
             started: false,
+            requested: false,
             first_wait,
             idle_wait,
             failed: None,
@@ -554,6 +675,7 @@ impl<S: ChunkSource> FetchStream<S> {
             if let Err(code) = self.source.start() {
                 return self.fail(ReadFailure::Refused(code));
             }
+            self.requested = true;
         }
         loop {
             if self.chunk_off < self.chunk.len() {
@@ -588,8 +710,10 @@ impl<S: ChunkSource> FetchStream<S> {
 impl<S: ChunkSource> Drop for FetchStream<S> {
     fn drop(&mut self) {
         // Released before the end, after a refusal or after a timeout alike:
-        // free the read and tell the host to stop sending the rest.
-        if self.started && self.delivered < self.size {
+        // free the read and tell the host to stop sending the rest. A read
+        // that never got its request out ("busy") must not touch the read of
+        // the same file that did.
+        if self.requested && self.delivered < self.size {
             self.source.cancel();
         }
     }
@@ -618,7 +742,8 @@ mod tests {
             grant_token: "tok".to_string(),
             paths: vec![PathBuf::from("a"), PathBuf::from("b")],
             files: vec![file("a.txt", 3), file("b.txt", 4)],
-            created: now,
+            last_used: now,
+            flow: false,
             consent: Consent::NotAsked,
             waiting: Vec::new(),
         }
@@ -640,7 +765,7 @@ mod tests {
         assert_eq!(u32_at(&bytes, first), FD_FILESIZE | FD_PROGRESSUI);
         assert_eq!(u32_at(&bytes, first + 64), 0, "size high");
         assert_eq!(u32_at(&bytes, first + 68), 3, "size low");
-        assert_eq!(&bytes[first + 72..first + 72 + 10], b"a . t x t ");
+        assert_eq!(&bytes[first + 72..first + 72 + 10], b"a\0.\0t\0x\0t\0");
         assert!(bytes[first + 72 + 10..first + FILEDESCRIPTOR_BYTES]
             .iter()
             .all(|b| *b == 0));
@@ -839,7 +964,7 @@ mod tests {
             window_id: 7,
             grant_token: "tok".into(),
             files: vec![file("a.txt", 3), file("b.txt", 4)],
-            created: now,
+            last_used: now,
         }
     }
 
@@ -1098,6 +1223,100 @@ mod tests {
         assert_eq!(drain(&mut s).map(|v| v.len()), Ok(3));
         drop(s);
         assert_eq!(*log.lock().unwrap(), vec!["start"], "complete: nothing to cancel");
+    }
+
+    #[test]
+    fn a_read_that_never_got_its_request_out_cancels_nothing() {
+        let mut src = script(vec![]);
+        src.start_error = Some("busy");
+        let log = src.log.clone();
+        let mut s = FetchStream::new(src, 10);
+        assert_eq!(s.read(&mut [0u8; 4]), Err(ReadFailure::Refused("busy")));
+        drop(s);
+        assert_eq!(*log.lock().unwrap(), vec!["start"], "the other read of the file goes on");
+    }
+
+    #[test]
+    fn reading_keeps_an_offer_alive_on_both_sides() {
+        let now = Instant::now();
+        let min = |m: u64| now + Duration::from_secs(m * 60);
+        let mut host = HostOffers::default();
+        host.insert(host_offer("c", OP, now), now);
+        let _ = host.fetch(OP, "c", 7, "tok", 0, min(9));
+        host.grant(OP);
+        host.touch(OP, "c", min(18));
+        host.touch(OP, "intruder", min(40));
+        assert!(matches!(
+            host.fetch(OP, "c", 7, "tok", 1, min(27)),
+            FetchDecision::Send { .. }
+        ));
+        assert_eq!(
+            host.fetch(OP, "c", 7, "tok", 1, min(37)),
+            FetchDecision::Refuse("offer-expired"),
+            "ten idle minutes still end it"
+        );
+
+        let mut viewer: ControllerOffers<&'static str> = ControllerOffers::default();
+        viewer.set(controller_offer(now));
+        assert!(viewer.begin_slot(OP, 0, "x", min(9)).is_ok());
+        viewer.note_read(OP, min(18));
+        assert!(viewer.begin_slot(OP, 1, "y", min(27)).is_ok());
+        assert!(viewer.current(min(37)).is_none());
+    }
+
+    #[test]
+    fn a_running_paste_outlives_the_clipboard_for_a_short_while() {
+        let now = Instant::now();
+        let mut offers: ControllerOffers<&'static str> = ControllerOffers::default();
+        offers.set(controller_offer(now));
+        assert!(!offers.in_use(OP, now), "nothing was pasted yet");
+        assert!(offers.begin_slot(OP, 0, "x", now).is_ok());
+        let long = now + PASTE_LINGER * 2;
+        assert!(offers.in_use(OP, long), "a read is waiting");
+        assert!(offers.take_slot(OP, "host", 0, "tok", 3, now).is_ok());
+        offers.note_read(OP, long);
+        assert!(offers.in_use(OP, long + PASTE_LINGER / 2), "between two files");
+        assert!(!offers.in_use(OP, long + PASTE_LINGER));
+        assert!(!offers.in_use("ffffffffffffffffffffffffffffffff", long));
+        offers.set(controller_offer(long));
+        assert!(!offers.in_use(OP, long), "a newer Copy starts clean");
+    }
+
+    #[test]
+    fn a_cancel_behind_the_question_takes_the_file_out_of_the_queue() {
+        let now = Instant::now();
+        let mut offers = HostOffers::default();
+        offers.insert(host_offer("c", OP, now), now);
+        let _ = offers.fetch(OP, "c", 7, "tok", 0, now);
+        let _ = offers.fetch(OP, "c", 7, "tok", 1, now);
+        offers.cancel_waiting(OP, "intruder", 1);
+        offers.cancel_waiting(OP, "c", 0);
+        assert_eq!(offers.grant(OP), vec![(1, PathBuf::from("b"), 4)]);
+        offers.set_flow(OP, "intruder", true);
+        assert!(!offers.flow(OP, "c"));
+        offers.set_flow(OP, "c", true);
+        assert!(offers.flow(OP, "c") && !offers.flow(OP, "intruder"));
+    }
+
+    #[test]
+    fn one_file_is_never_sent_twice_at_once() {
+        let key = |c: &str, i| (c.to_string(), OP.to_string(), i);
+        let mut sends = ActiveSends::default();
+        let BeginSend::Started(first) = sends.begin(&key("c", 0)) else {
+            panic!("nothing else sends it");
+        };
+        assert!(matches!(sends.begin(&key("c", 0)), BeginSend::Busy));
+        assert!(matches!(sends.begin(&key("c", 1)), BeginSend::Started(_)));
+        assert!(matches!(sends.begin(&key("d", 0)), BeginSend::Started(_)));
+        assert!(!sends.cancel(|k| *k == key("intruder", 0)));
+        assert!(sends.cancel(|k| *k == key("c", 0)));
+        assert!(first.load(Ordering::Relaxed));
+        assert!(matches!(sends.begin(&key("c", 0)), BeginSend::Stopping));
+        sends.end(&key("c", 0));
+        let BeginSend::Started(second) = sends.begin(&key("c", 0)) else {
+            panic!("the cancelled one is gone");
+        };
+        assert!(!second.load(Ordering::Relaxed), "an old cancel does not stick");
     }
 
     #[test]

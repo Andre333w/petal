@@ -792,7 +792,7 @@ fn ask_about_drop(
         "file-transfer: drop target for window {window_id}: {}",
         destination.source_code()
     );
-    {
+    let (grant_token, operation_id) = {
         let mut map = pending().lock_unpoisoned();
         // Gone: the controller left or lost control during the lookup.
         let Some(entry) = map.get_mut(&consent_id) else {
@@ -800,6 +800,19 @@ fn ask_about_drop(
         };
         entry.destination = destination.clone();
         entry.deadline = Instant::now() + CONSENT_TIMEOUT;
+        (entry.grant_token.clone(), entry.peer_operation_id.clone())
+    };
+    let still_granted = state
+        .control_channel_snapshot()
+        .is_some_and(|(_, me)| sender_holds_grant(state, &me, sender, window_id, &grant_token));
+    if !still_granted {
+        pending().lock_unpoisoned().remove(&consent_id);
+        let app = app.clone();
+        let sender = sender.to_string();
+        tauri::async_runtime::spawn(async move {
+            let _ = send_answer(&app, &sender, &operation_id, false, Some("not-authorized")).await;
+        });
+        return;
     }
     if skips_question(state, window_id) {
         log::info!(

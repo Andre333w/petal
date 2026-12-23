@@ -239,8 +239,8 @@ pub(crate) fn host_offer_pull(
     );
     if let Some(old) = replaced {
         // A question still open for the older offer is moot.
+        // Its file already on the way may finish.
         withdraw_question(app, controller_id, &old);
-        cancel_offer_sends(controller_id, &old);
     }
     log::info!(
         "file-transfer: kept an offer of {} file(s) from window {window_id}; manifest sent, nobody asked yet",
@@ -483,16 +483,18 @@ fn spawn_send(
     let flow = host_offers()
         .lock_unpoisoned()
         .flow(&operation_id, &controller_id);
+    // Claimed before the task starts, so a cancel right behind it is not lost.
+    let mut begin = active_sends().lock_unpoisoned().begin(&key);
     tauri::async_runtime::spawn(async move {
         // One send per file at a time. A paste that was cancelled and started
         // again waits for the old send to notice (within GRANT_RECHECK).
         let give_up = Instant::now() + SEND_STOP_WAIT;
         let cancelled = loop {
-            let begin = active_sends().lock_unpoisoned().begin(&key);
             match begin {
                 BeginSend::Started(cancelled) => break cancelled,
                 BeginSend::Stopping if Instant::now() < give_up => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
+                    begin = active_sends().lock_unpoisoned().begin(&key);
                 }
                 BeginSend::Stopping | BeginSend::Busy => {
                     log::info!("file-transfer: file {index} of an offer is already being sent");

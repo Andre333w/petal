@@ -700,7 +700,12 @@ impl<S: ChunkSource> FetchStream<S> {
                     self.chunk_off = 0;
                 }
                 SourceEvent::End => return self.fail(ReadFailure::SizeMismatch),
-                SourceEvent::Failed(code) => return self.fail(ReadFailure::Refused(code)),
+                SourceEvent::Failed(code) => {
+                    // The host refused this read because another one of the
+                    // same file is running: a cancel from us would stop that one.
+                    self.requested &= code != "busy";
+                    return self.fail(ReadFailure::Refused(code));
+                }
                 SourceEvent::TimedOut => return self.fail(ReadFailure::TimedOut),
             }
         }
@@ -916,7 +921,7 @@ mod tests {
             offers.fetch(OP, "c", 7, "tok", 0, later),
             FetchDecision::AskConsent { .. }
         ));
-        let expired = now + HOST_OFFER_TTL;
+        let expired = later + HOST_OFFER_TTL;
         assert_eq!(
             offers.fetch(OP, "c", 7, "tok", 0, expired),
             FetchDecision::Refuse("offer-expired")
@@ -1234,6 +1239,12 @@ mod tests {
         assert_eq!(s.read(&mut [0u8; 4]), Err(ReadFailure::Refused("busy")));
         drop(s);
         assert_eq!(*log.lock().unwrap(), vec!["start"], "the other read of the file goes on");
+        let src = script(vec![SourceEvent::Failed("busy")]);
+        let log = src.log.clone();
+        let mut s = FetchStream::new(src, 10);
+        assert_eq!(s.read(&mut [0u8; 4]), Err(ReadFailure::Refused("busy")));
+        drop(s);
+        assert_eq!(*log.lock().unwrap(), vec!["start"], "refused by the host as busy");
     }
 
     #[test]

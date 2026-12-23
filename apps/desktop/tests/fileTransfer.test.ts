@@ -145,7 +145,9 @@ test('free file transfer: while any share is on, a click is the way out', () => 
 });
 
 test('the control overlay sends drops only through the grant-checked command', () => {
-  assert.match(controlRoute, /listen<RemoteFileDropEvent>\(EVENTS\.remoteFileDrop,/);
+  // An unscoped listen hears drops on every other remote window as well.
+  assert.match(controlRoute, /getCurrentWebviewWindow\(\)\.listen<RemoteFileDropEvent>\(EVENTS\.remoteFileDrop,/);
+  assert.equal(controlRoute.match(/EVENTS\.remoteFileDrop\b/g)?.length, 1);
   assert.equal(EVENTS.remoteFileDrop, 'remote-file-drop');
   assert.match(compositorRs, /REMOTE_FILE_DROP_EVENT: &str = "remote-file-drop"/);
   assert.match(compositorRs, /forward_file_drops\(&overlay\);/);

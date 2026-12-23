@@ -12,6 +12,7 @@
     fileDropViewerMessage
   } from '#lib/fileTransfer.js';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+  import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
   import { beginCompositorResizeDrag, type CompositorResizeDirection } from '#lib/compositorResize.js';
   import {
     normalizedControlPoint,
@@ -1039,7 +1040,9 @@
     // The native overlay forwards OLE file drops (windows_compositor.rs
     // `forward_file_drops`): WebView2's own drag-drop events do not reach
     // this route while control is active.
-    listen<RemoteFileDropEvent>(EVENTS.remoteFileDrop, (event) => {
+    // Scoped to THIS window: the plain `listen` (target Any) also hears events
+    // emitted to another overlay, and would send its files to our host too.
+    getCurrentWebviewWindow().listen<RemoteFileDropEvent>(EVENTS.remoteFileDrop, (event) => {
       void onFilesDropped(event.payload.paths, event.payload.x, event.payload.y);
     })
       .then((unlisten) => {

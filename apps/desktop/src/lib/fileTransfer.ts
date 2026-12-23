@@ -81,6 +81,8 @@ export function fileTransferReasonText(reason: string | undefined | null): strin
       return 'folders cannot be sent yet';
     case 'unreadable':
       return 'a file could not be read';
+    case 'busy':
+      return 'the same file is already being copied';
     case 'too-many-pending':
       return 'too many requests are waiting for the sharer';
     default:

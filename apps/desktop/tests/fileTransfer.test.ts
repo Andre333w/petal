@@ -163,6 +163,23 @@ test('the consent panel asks once per batch and answers by operation id', () => 
   assert.match(consentRoute, /a\.operationId === b\.operationId/, 'two batches from one controller are two prompts');
 });
 
+test('a file prompt goes away with its grant or offer, not with an unrelated status', () => {
+  const onStatus = consentRoute.slice(consentRoute.indexOf('const unStatus'), consentRoute.indexOf('const unWithdrawn'));
+  assert.match(onStatus, /s\.status === 'stopped' \|\| s\.status === 'disabled'\) \{\s*drop\(s\.windowId, s\.controllerId\);/);
+  assert.equal(onStatus.match(/drop\(s\.windowId, s\.controllerId\);/g)?.length, 1, 'only teardown drops every kind');
+  assert.equal(EVENTS.controlConsentWithdrawn, 'control-consent-withdrawn');
+  const pullRs = read('../src-tauri/src/remote_control_file_pull.rs');
+  assert.match(pullRs, /"control-consent-withdrawn"/);
+  assert.equal(pullRs.match(/withdraw_question\(app, /g)?.length, 2, 'replaced and revoked offers');
+  assert.match(consentRoute, /dropFileRequest\(event\.payload\.operationId\)/);
+});
+
+test('the consent card keeps its buttons inside the native panel', () => {
+  const panelRs = read('../src-tauri/src/control_consent_windows.rs');
+  const cap = /CONTROL_CONSENT_MAX_HEIGHT: f64 = (\d+)\.0/.exec(panelRs)?.[1];
+  assert.ok(consentRoute.includes(`max-height: ${cap}px;`), 'the card and the panel share one cap');
+});
+
 test('file-drop code never logs names or paths', () => {
   for (const line of fileDropRs.split('\n').filter((l) => /log::(info|warn|debug|error)!/.test(l))) {
     assert.doesNotMatch(line, /\.name|path|file_name/, line.trim());

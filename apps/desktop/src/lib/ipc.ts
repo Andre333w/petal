@@ -343,6 +343,8 @@ export const EVENTS = {
    * Windows mode escalation. Both are rendered by the same non-activating
    * control-consent panel and never auto-approve. */
   controlConsentRequested: 'control-consent-requested',
+  /** The host no longer needs an answer to a file prompt (its offer is gone). */
+  controlConsentWithdrawn: 'control-consent-withdrawn',
   /**
    * A REMOTE peer started sharing a window (#679) -- emitted from
    * `transport::subscriber` right after `compositor::ensure_window`
@@ -2337,6 +2339,7 @@ export interface EventPayloads {
   [EVENTS.regionViewOptionsChanged]: RegionViewOptionsChanged;
   [EVENTS.regionControlStateChanged]: RegionControlStateChanged;
   [EVENTS.controlConsentRequested]: ControlConsentRequestedEvent;
+  [EVENTS.controlConsentWithdrawn]: { operationId: string };
   [EVENTS.remoteControlStatus]: RemoteControlStatus;
   [EVENTS.remoteShareStarted]: RemoteShareStartedEvent;
   [EVENTS.resilienceEvent]: ResilienceEvent;

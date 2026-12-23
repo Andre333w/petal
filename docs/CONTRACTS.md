@@ -1209,8 +1209,9 @@ longer only refused, but it also moves nothing and asks nobody:
 
 1. `offer` (host → controller, MIME `application/json`, attributes `kind`,
    `windowId`, `grantToken`; body as `request`: the Copy's `operationId`,
-   names and sizes). The host keeps the local paths (10 min TTL, one offer per
-   controller, a newer Copy replaces it) and no consent prompt is shown.
+   names and sizes). The host keeps the local paths (until 10 min pass without
+   a read, one offer per controller, a newer Copy replaces it) and no consent
+   prompt is shown.
 2. The controller accepts an offer only if it matches its own Copy from the
    last 60 s (operation id, host, window, grant token) and its local clipboard
    has not changed since that Copy. On Windows it publishes the manifest as a
@@ -1223,11 +1224,14 @@ longer only refused, but it also moves nothing and asks nobody:
    denies); on approval it sends that file as a `file` stream (same attributes
    and exact-size rule as a drop; the controller accepts only a stream a
    waiting read asked for, whose declared length equals the manifest size).
-   Later fetches of the same offer need no new question. A refusal is an
+   Later fetches of the same offer need no new question. The host sends one
+   file at most once at a time: a second fetch of it meanwhile is refused with
+   `busy`. A refusal is an
    `answer` with `accepted: false`, a closed `reason` and, when it concerns
    one file, its `index`.
 4. `revoke` (controller → host, JSON, same attributes; body `{operationId}`)
-   is sent when the controller's clipboard no longer holds the offer.
+   is sent when the controller's clipboard no longer holds the offer and no
+   paste of it is still running. The host then stops its files in flight.
 
 5. `cancel` (controller → host, same attributes as `fetch`, body
    `{operationId, index}`) is sent when the paste lets go of a file before

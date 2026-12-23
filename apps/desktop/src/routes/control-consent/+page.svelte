@@ -226,8 +226,18 @@
         drop(s.windowId, s.controllerId, 'control');
         return;
       }
-      // Share/controller/policy teardown invalidates either prompt kind.
-      drop(s.windowId, s.controllerId);
+      // Share/controller/policy teardown invalidates every prompt kind.
+      if (s.status === 'stopped' || s.status === 'disabled') {
+        drop(s.windowId, s.controllerId);
+        return;
+      }
+      // Anything else (a minimized window, a truncated text) says nothing about
+      // the grant: the file questions stay open.
+      drop(s.windowId, s.controllerId, 'control');
+      drop(s.windowId, s.controllerId, 'fullControlEscalation');
+    });
+    const unWithdrawn = listen<{ operationId: string }>(EVENTS.controlConsentWithdrawn, (event) => {
+      dropFileRequest(event.payload.operationId);
     });
     const unShareState = listen<{ windowId: number; shared: boolean }>(EVENTS.shareStateChanged, (event) => {
       if (!event.payload.shared) {
@@ -244,6 +254,7 @@
       clearInterval(tickTimer);
       unRequested.then((u) => u()).catch(() => {});
       unStatus.then((u) => u()).catch(() => {});
+      unWithdrawn.then((u) => u()).catch(() => {});
       unShareState.then((u) => u()).catch(() => {});
       unShareControlMode.then((u) => u()).catch(() => {});
       unRoomLeft.then((u) => u()).catch(() => {});
@@ -325,6 +336,9 @@
   .card {
     box-sizing: border-box;
     width: 100%;
+    /* The native panel never grows past 360px (CONTROL_CONSENT_MAX_HEIGHT):
+       the text scrolls, so Allow and Deny are always in reach. */
+    max-height: 360px;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -342,6 +356,8 @@
     flex-direction: column;
     gap: 4px;
     min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
   }
 
   /* The copy column caps at 340px and WRAPS; overflow-wrap keeps an unbroken
@@ -378,6 +394,7 @@
     padding: 0;
     max-width: 340px;
     max-height: 150px;
+    flex: none;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -403,6 +420,7 @@
   }
 
   .actions {
+    flex: none;
     display: flex;
     justify-content: flex-end;
     gap: 8px;

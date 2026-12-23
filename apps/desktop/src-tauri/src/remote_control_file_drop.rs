@@ -71,6 +71,8 @@ pub(super) const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
 const ACCEPTED_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 /// How long the viewer keeps a request it has not heard back about.
 const OUTGOING_TTL: Duration = Duration::from_secs(60);
+/// The host's own timeout answers first; past this much more nobody will.
+const ANSWER_GRACE: Duration = Duration::from_secs(15);
 /// One stream may stall this long between chunks before the host gives up.
 pub(super) const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Files share the reliable channel with clicks and keys: send in small
@@ -238,10 +240,11 @@ struct SentDrop {
     window_id: u32,
     /// Per file: None = no result yet, Some(Ok) saved, Some(Err(reason)).
     results: Vec<Option<Result<(), &'static str>>>,
-    created: Instant,
+    /// Approval, a result, or bytes going out.
+    last_progress: Instant,
 }
 
-/// How long the viewer waits for the results of a drop it sent.
+/// How long the viewer waits for the results of a drop once nothing moves.
 const SENT_TTL: Duration = Duration::from_secs(30 * 60);
 
 fn sent_drops() -> &'static Mutex<HashMap<String, SentDrop>> {
@@ -273,11 +276,11 @@ fn note_result(
 
 /// Has the host already told us this file failed? Then stop sending it.
 fn sent_file_failed(operation_id: &str, index: usize) -> Option<&'static str> {
-    match sent_drops()
-        .lock_unpoisoned()
-        .get(operation_id)
-        .and_then(|b| b.results.get(index).copied().flatten())
-    {
+    let mut map = sent_drops().lock_unpoisoned();
+    let batch = map.get_mut(operation_id)?;
+    // Asked while the file is on its way: the batch is alive.
+    batch.last_progress = Instant::now();
+    match batch.results.get(index).copied().flatten() {
         Some(Err(reason)) => Some(reason),
         _ => None,
     }
@@ -716,12 +719,6 @@ fn host_on_request(
         refuse("not-authorized");
         return;
     }
-    // The folder under the viewer's drop point, if any. Logged by source only.
-    let destination = resolve_destination(state, window_id, request.point);
-    log::info!(
-        "file-transfer: drop target for window {window_id}: {}",
-        destination.source_code()
-    );
     let Some(consent_id) = new_consent_id() else {
         return;
     };
@@ -753,21 +750,68 @@ fn host_on_request(
                 files: request.files.clone(),
                 deadline: now + CONSENT_TIMEOUT,
                 kind: PendingKind::Drop,
-                destination: destination.clone(),
+                destination: DropDestination::Downloads,
             },
         );
+    }
+    // The folder lookup asks Explorer and may take a second: only for a request
+    // that already has its place in the queue, and never on an async worker.
+    let app = app.clone();
+    let sender = sender.to_string();
+    tauri::async_runtime::spawn(async move {
+        let lookup = app.clone();
+        let point = request.point;
+        let destination = tokio::task::spawn_blocking(move || {
+            lookup
+                .try_state::<SessionState>()
+                .map(|state| resolve_destination(state.inner(), window_id, point))
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(DropDestination::Downloads);
+        ask_about_drop(&app, &sender, window_id, consent_id, request.files, destination);
+    });
+}
+
+/// The destination is known: ask the sharer (or approve, in free transfer).
+fn ask_about_drop(
+    app: &AppHandle,
+    sender: &str,
+    window_id: u32,
+    consent_id: String,
+    files: Vec<DropFile>,
+    destination: DropDestination,
+) {
+    let Some(state) = app.try_state::<SessionState>() else {
+        return;
+    };
+    let state = state.inner();
+    // Logged by source only.
+    log::info!(
+        "file-transfer: drop target for window {window_id}: {}",
+        destination.source_code()
+    );
+    {
+        let mut map = pending().lock_unpoisoned();
+        // Gone: the controller left or lost control during the lookup.
+        let Some(entry) = map.get_mut(&consent_id) else {
+            return;
+        };
+        entry.destination = destination.clone();
+        entry.deadline = Instant::now() + CONSENT_TIMEOUT;
     }
     if skips_question(state, window_id) {
         log::info!(
             "file-transfer: drop request ({} file(s)) for window {window_id}; free transfer is on, not asking",
-            request.files.len()
+            files.len()
         );
         approve_without_question(app, consent_id);
         return;
     }
     log::info!(
         "file-transfer: drop request ({} file(s)) for window {window_id}; asking the sharer",
-        request.files.len()
+        files.len()
     );
     let payload = ControlConsentRequestedPayload {
         kind: ControlConsentPromptKind::FileDrop,
@@ -777,7 +821,7 @@ fn host_on_request(
         window_title: state.active_share_source_title(window_id),
         timeout_ms: CONSENT_TIMEOUT.as_millis() as u64,
         operation_id: Some(consent_id.clone()),
-        files: Some(request.files),
+        files: Some(files),
         destination: destination_display(app, &destination),
     };
     let _ = app.emit("control-consent-requested", payload);
@@ -1257,9 +1301,9 @@ fn place_without_overwrite(
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(_) => return Err(FileTransferError::NoFreeName),
                 };
-                let mut input =
-                    std::fs::File::open(temp).map_err(|_| FileTransferError::NoFreeName)?;
-                if std::io::copy(&mut input, &mut out).is_err() {
+                let copied = std::fs::File::open(temp)
+                    .and_then(|mut input| std::io::copy(&mut input, &mut out));
+                if copied.is_err() {
                     drop(out);
                     let _ = std::fs::remove_file(&dest);
                     return Err(FileTransferError::NoFreeName);
@@ -1367,15 +1411,25 @@ async fn on_file(
         Ok(())
     }
     .await;
-    let placed = result.and_then(|()| {
+    let ready = result.and_then(|()| {
         if !generation.is_current() {
             return Err(FileTransferError::UnknownFile);
         }
         if !sender_holds_grant(state.inner(), local_identity, sender, window_id, &grant_token) {
             return Err(FileTransferError::NotAuthorized);
         }
-        place_without_overwrite(&temp, &dest_dir, &file.name)
+        Ok(())
     });
+    let placed = match ready {
+        Ok(()) => {
+            // Without hard links (FAT, some shares) this copies the whole file.
+            let (temp, dir, name) = (temp.clone(), dest_dir.clone(), file.name.clone());
+            tokio::task::spawn_blocking(move || place_without_overwrite(&temp, &dir, &name))
+                .await
+                .unwrap_or(Err(FileTransferError::WriteFailed))
+        }
+        Err(error) => Err(error),
+    };
     let _ = std::fs::remove_file(&temp);
     let saved = placed.is_ok();
     if let Err(error) = &placed {
@@ -1548,13 +1602,13 @@ fn record_result(app: &AppHandle, sender: Option<&str>, result: FileResult) {
     let now = Instant::now();
     let (finished, batch_info) = {
         let mut map = sent_drops().lock_unpoisoned();
-        map.retain(|_, b| now.duration_since(b.created) < SENT_TTL);
         let Some(batch) = map.get_mut(&result.operation_id) else {
             return;
         };
         if sender.is_some_and(|sender| batch.target != sender) {
             return;
         }
+        batch.last_progress = now;
         let finished = note_result(batch, result.index, outcome);
         let info = (batch.role, batch.window_id, batch.target.clone());
         if finished.is_some() {
@@ -1709,7 +1763,36 @@ pub async fn remote_file_drop_send(
             total_count: None,
         },
     );
+    expire_unanswered(app, operation_id.clone());
     Ok(operation_id)
+}
+
+/// A host that never answers (an older Petal, or one that left) must not leave
+/// "Asking to send" on the viewer's screen for good.
+fn expire_unanswered(app: AppHandle, operation_id: String) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(CONSENT_TIMEOUT + ANSWER_GRACE).await;
+        let Some(batch) = outgoing().lock_unpoisoned().remove(&operation_id) else {
+            return;
+        };
+        log::info!(
+            "file-transfer: no answer to a drop request for window {}",
+            batch.window_id
+        );
+        emit_status(
+            &app,
+            FileDropStatus {
+                role: batch.role,
+                window_id: batch.window_id,
+                peer_identity: batch.target,
+                operation_id,
+                status: "denied",
+                file_count: batch.paths.len(),
+                reason: Some("consent-timed-out"),
+                total_count: None,
+            },
+        );
+    });
 }
 
 /// Reason codes a host may send back; anything else is shown as "failed".
@@ -1784,16 +1867,20 @@ fn viewer_on_answer(app: &AppHandle, sender: &str, body: &[u8]) {
     }
     emit_status(app, status("sending", None, batch.paths.len()));
     let flow = answer.flow == Some(FLOW_VERSION);
-    sent_drops().lock_unpoisoned().insert(
+    let mut sent_map = sent_drops().lock_unpoisoned();
+    let now = Instant::now();
+    sent_map.retain(|_, b| now.duration_since(b.last_progress) < SENT_TTL);
+    sent_map.insert(
         answer.operation_id.clone(),
         SentDrop {
             role: batch.role,
             target: batch.target.clone(),
             window_id: batch.window_id,
             results: vec![None; batch.paths.len()],
-            created: Instant::now(),
+            last_progress: now,
         },
     );
+    drop(sent_map);
     let app = app.clone();
     let operation_id = answer.operation_id.clone();
     tauri::async_runtime::spawn(async move {
@@ -2348,7 +2435,7 @@ mod tests {
             target: "host".into(),
             window_id: 1,
             results: vec![None; 3],
-            created: Instant::now(),
+            last_progress: Instant::now(),
         };
         assert_eq!(note_result(&mut batch, 0, Ok(())), None);
         assert_eq!(note_result(&mut batch, 0, Err("write-failed")), None, "first word stands");
@@ -2418,6 +2505,10 @@ mod tests {
             place_without_overwrite(&temp, &dir, "../evil"),
             Err(FileTransferError::NameHasSeparator)
         );
+        // The finished part vanished (antivirus): no empty file under its name.
+        std::fs::remove_file(&temp).unwrap();
+        assert!(place_without_overwrite(&temp, &dir, "pusty.txt").is_err());
+        assert!(!dir.join("pusty.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

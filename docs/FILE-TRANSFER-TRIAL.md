@@ -40,11 +40,11 @@ branches. On an older build, note the result and go on.
 ## If something goes wrong
 
 Write down the case, the time and what each side showed, and keep
-`%APPDATA%\Petal\logs\petal.log` from **both** computers. This prints the
+the `petal.log` files in `%APPDATA%\Petal\logs` from **both** computers. This prints the
 relevant part (it holds counts and reasons, no file names):
 
 ```powershell
-Select-String -Path "$env:APPDATA\Petal\logs\petal.log" -Pattern "file-transfer" | Select-Object -Last 60 | ForEach-Object Line
+Select-String -Path "$env:APPDATA\Petal\logs\petal.log*" -Pattern "file-transfer" | Select-Object -Last 60 | ForEach-Object Line
 ```
 
 | Last line in the log | Meaning |

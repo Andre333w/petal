@@ -44,7 +44,7 @@ the `petal.log` files in `%APPDATA%\Petal\logs` from **both** computers. This pr
 relevant part (it holds counts and reasons, no file names):
 
 ```powershell
-Select-String -Path "$env:APPDATA\Petal\logs\petal.log*" -Pattern "file-transfer" | Select-Object -Last 60 | ForEach-Object Line
+Select-String -Path "$env:APPDATA\Petal\logs\petal.log*" -Pattern "file-transfer", "copy (request )?for window" | Select-Object -Last 60 | ForEach-Object Line
 ```
 
 | Last line in the log | Meaning |
@@ -54,3 +54,4 @@ Select-String -Path "$env:APPDATA\Petal\logs\petal.log*" -Pattern "file-transfer
 | `no answer to a drop request` on C | S runs an older Petal, or left |
 | `paste read failed: timed-out` on C | The connection stalled, or nobody answered |
 | `file-list-on-non-windows-host` on S | S is not on Windows; copying files from it is not supported |
+| `copy for window ... failed: clipboard-unavailable` on S, or Ctrl+C in S's window does nothing at all | On older builds: nothing had been copied on that computer since sign-in. Copy any text there once and try again |

@@ -328,6 +328,24 @@ pub(crate) fn item_folder(
     is_dir(&candidate).then_some(candidate)
 }
 
+/// With "hide extensions" on, Explorer shows `foo.zip` and the folder `foo`
+/// under the same name, so a drop on the file must not land in the folder.
+/// Folders always show their full name; only a file can be mistaken for one.
+pub(crate) fn a_file_may_show_as(folder: &Path, name: &str) -> bool {
+    let wanted = name.to_lowercase();
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.extension().is_some()
+            && path
+                .file_stem()
+                .is_some_and(|stem| stem.to_string_lossy().to_lowercase() == wanted)
+            && !entry.file_type().is_ok_and(|kind| kind.is_dir())
+    })
+}
+
 /// Pure choice of the destination. `explorer_folder` is the folder the active
 /// Explorer tab shows (None for virtual folders), `desktop_folder` the user's
 /// Desktop, `item_name` the list item under the cursor in that same process.
@@ -718,6 +736,23 @@ mod tests {
         );
         assert_eq!(choose(RootKind::Other, true, None, None), DropDestination::Downloads);
         assert_eq!(DropDestination::Downloads.source_code(), "downloads");
+    }
+
+    #[test]
+    fn a_file_shown_without_its_extension_is_not_taken_for_a_folder() {
+        let dir = std::env::temp_dir().join(format!("petal-shown-name-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["foo", "bar", "v1", "v1.2"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join("Foo.zip"), b"x").unwrap();
+        std::fs::write(dir.join("notes"), b"x").unwrap();
+        assert!(a_file_may_show_as(&dir, "foo"), "Foo.zip also shows as foo");
+        assert!(!a_file_may_show_as(&dir, "bar"));
+        assert!(!a_file_may_show_as(&dir, "v1"), "v1.2 is a folder and shows its whole name");
+        assert!(!a_file_may_show_as(&dir, "notes"), "no extension to hide");
+        assert!(!a_file_may_show_as(&dir.join("missing"), "foo"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

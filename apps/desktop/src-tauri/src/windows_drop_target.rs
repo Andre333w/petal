@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::platform::cg::WindowFrame;
 use crate::remote_file_transfer::{
-    choose_destination, classify_root_class, directory_is_usable, map_drop_point,
+    a_file_may_show_as, choose_destination, classify_root_class, directory_is_usable, map_drop_point,
     root_is_permitted, DropDestination, DropPoint, RootKind,
 };
 use crate::windows_capture_target::TargetKind;
@@ -262,11 +262,15 @@ fn resolve_inner(
             RootKind::Explorer => {
                 let root_value = root.0 as isize;
                 folder = run_with_deadline(deadline, move || explorer_folder(root_value));
-                if folder.is_some() {
+                if let Some(current) = folder.clone() {
                     let mut pid = 0u32;
                     unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
                     if pid != 0 {
-                        item = run_with_deadline(deadline, move || item_name_at((px, py), pid));
+                        // An icon that may be a file goes to the open folder.
+                        item = run_with_deadline(deadline, move || {
+                            item_name_at((px, py), pid)
+                                .filter(|name| !a_file_may_show_as(&current, name))
+                        });
                     }
                 }
             }

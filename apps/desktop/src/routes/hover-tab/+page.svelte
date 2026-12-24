@@ -789,10 +789,12 @@
     const windowId = currentWindowId;
     if (windowId === null || !sharedWindows.has(windowId)) return;
     const effectiveMode = displayLike ? 'fullControl' : mode;
+    const previousMode = shareControlMode;
     shareControlMode = effectiveMode;
     try {
       await invoke(COMMANDS.setShareControlMode, { windowId, controlMode: effectiveMode });
     } catch (e) {
+      if (currentWindowId === windowId) shareControlMode = previousMode;
       console.error(`set_share_control_mode(${windowId}) failed`, e);
     }
   }

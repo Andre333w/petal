@@ -3388,18 +3388,15 @@ pub async fn set_share_control_mode(
     let requested_mode =
         crate::remote_control_core::RemoteControlMode::from_wire_option(control_mode.as_deref());
     // Raising the mode is the sharer's decision. A controller's click on the
-    // share menu is a real click, so right after one the mode stays as it is
-    // (applied again, so the menu shows the truth).
+    // share menu is a real click, so right after one the mode stays as it is.
+    // Refused before the change itself: that would also drop an open question.
     #[cfg(target_os = "windows")]
-    let requested_mode = if requested_mode
-        == crate::remote_control_core::RemoteControlMode::FullControl
+    if requested_mode == crate::remote_control_core::RemoteControlMode::FullControl
         && crate::windows_remote_control::petal_was_just_used_remotely()
     {
         log::info!("windows session: control mode for window={window_id} not raised: remote input");
-        crate::windows_remote_control::share_mode(window_id)
-    } else {
-        requested_mode
-    };
+        return Err(ShareError::Unknown("remote-input".to_string()));
+    }
     set_share_control_mode_for_window(&app, state.inner(), window_id, requested_mode).await
 }
 

@@ -951,6 +951,7 @@ mod tests {
             ("region_lock.rs", 1),           // test fixture
             ("session_stub.rs", 1),          // test fixture (#580)
             ("windows_remote_control.rs", 1), // test fixture
+            ("windows_file_clipboard.rs", 1), // test fixture (HWND_MESSAGE)
         ];
         // Plain `.build()` calls in files that build windows: each listed one
         // builds something else. A builder kept aside and built plainly

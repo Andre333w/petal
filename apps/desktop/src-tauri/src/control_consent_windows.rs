@@ -7,7 +7,7 @@
 
 #![cfg(target_os = "windows")]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -23,6 +23,13 @@ const CONTROL_CONSENT_TOP_MARGIN: f64 = 96.0;
 // measurement call already queued on the Tauri main thread from showing the
 // transparent singleton again after the user answered the request.
 static PRESENTATION_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The panel's top-level HWND, kept so remote input can be kept off it.
+static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub(crate) fn panel_hwnd() -> Option<isize> {
+    Some(PANEL_HWND.load(Ordering::Acquire)).filter(|raw| *raw != 0)
+}
 
 /// Create the hidden singleton on the Tauri main thread during setup. The
 /// route remains loaded so the first consent event cannot race WebView2 boot.
@@ -48,6 +55,10 @@ pub fn create_control_consent_panel(app: &AppHandle) {
 
     match builder.build_petal() {
         Ok(window) => {
+            match window.hwnd() {
+                Ok(raw) => PANEL_HWND.store(raw.0 as isize, Ordering::Release),
+                Err(error) => log::error!("control_consent: panel HWND unavailable: {error}"),
+            }
             let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
                 x: -10000,
                 y: -10000,

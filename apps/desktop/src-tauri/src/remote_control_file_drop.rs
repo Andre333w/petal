@@ -912,7 +912,8 @@ struct FreeFileTransferChanged {
 
 /// The one place that changes the mode, whichever control was clicked. The
 /// share record holds the state; every sharer-side window is told about it.
-/// Returns the resulting value; an unknown share stays off.
+/// Returns the resulting value; an unknown share stays off, and so does one
+/// that a controller, not the sharer, tried to turn on.
 pub(crate) fn apply_free_file_transfer(
     app: &AppHandle,
     state: &SessionState,
@@ -921,6 +922,14 @@ pub(crate) fn apply_free_file_transfer(
 ) -> bool {
     #[cfg(target_os = "windows")]
     {
+        // Only the sharer may switch the questions off. A controller's click on
+        // a Petal window is a real click, so refuse right after one.
+        if enabled && crate::windows_remote_control::petal_was_just_pressed_remotely() {
+            log::info!(
+                "file-transfer: free transfer for window {window_id} not turned on: remote input"
+            );
+            return state.share_free_file_transfer(window_id);
+        }
         let Some(previous) = state.set_share_free_file_transfer(window_id, enabled) else {
             return false;
         };

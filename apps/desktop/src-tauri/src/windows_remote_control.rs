@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
     GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindow,
     IsWindowVisible, PostMessageW, SendMessageTimeoutW, SetCursorPos, SetForegroundWindow,
-    WindowFromPoint, GA_ROOTOWNER, GUITHREADINFO, GWL_STYLE, SMTO_ABORTIFHUNG, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WindowFromPoint, GA_ROOT, GA_ROOTOWNER, GUITHREADINFO, GWL_STYLE, SMTO_ABORTIFHUNG, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::platform::cg::WindowFrame;
@@ -828,6 +828,10 @@ fn replay_display(
         RemoteControlType::Key => with_global_input(|| {
             let pid = foreground_pid()?;
             validate_foreground_integrity(pid)?;
+            // A release always goes through, so no key stays held.
+            if message.action != Some(RemoteControlAction::Up) {
+                guard_remote_keys()?;
+            }
             reject_secure_field(unsafe { GetForegroundWindow() }, pid)?;
             validate_foreground_integrity(pid)?;
             ensure_current_target(message, RemoteControlTargetKind::Display, None)?;
@@ -836,6 +840,7 @@ fn replay_display(
         RemoteControlType::Text => with_global_input(|| {
             let pid = foreground_pid()?;
             validate_foreground_integrity(pid)?;
+            guard_remote_keys()?;
             reject_secure_field(unsafe { GetForegroundWindow() }, pid)?;
             validate_foreground_integrity(pid)?;
             ensure_current_target(message, RemoteControlTargetKind::Display, None)?;
@@ -859,6 +864,12 @@ fn replay_display_pointer(
         let pid = foreground_pid()?;
         validate_foreground_integrity(pid)?;
         ensure_current_target(message, RemoteControlTargetKind::Display, None)?;
+        if matches!(
+            message.action,
+            Some(RemoteControlAction::Down | RemoteControlAction::Click)
+        ) {
+            guard_remote_press(px, py)?;
+        }
         if unsafe { SetCursorPos(px, py) }.is_err() {
             return Err("SetCursorPos failed for display pointer".to_string());
         }
@@ -987,6 +998,14 @@ fn replay_window_pointer_global(
         // and re-checked here against any race between raise and replay.
         if message.action != Some(RemoteControlAction::Up) {
             validate_pointer_point(message.window_id, hwnd, px, py)?;
+        }
+        // The point check above looks through Petal's own windows, but the
+        // press below is a real one and lands on whatever is on top.
+        if matches!(
+            message.action,
+            Some(RemoteControlAction::Down | RemoteControlAction::Click)
+        ) {
+            guard_remote_press(px, py)?;
         }
         // A release is never DROPPED once a button was pressed (a covered
         // point mid-gesture must still submit the Up). But warping the cursor
@@ -1468,6 +1487,82 @@ fn validate_pointer_point(window_id: u32, hwnd: HWND, px: i32, py: i32) -> Resul
     pointer_root_matches_target(point_root, target_root, overlay_roots.as_slice())
         .then_some(())
         .ok_or_else(|| "pointer point belongs to another window".to_string())
+}
+
+/// What a remote press or key would reach among Petal's own windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnSurface {
+    /// Not a Petal window.
+    None,
+    /// The panel where the sharer answers controllers.
+    Consent,
+    /// Any other Petal window, native menus included.
+    Other,
+}
+
+fn own_surface(root: isize, root_pid: u32, own_pid: u32, consent: Option<isize>) -> OwnSurface {
+    if root != 0 && Some(root) == consent {
+        OwnSurface::Consent
+    } else if root_pid == own_pid {
+        OwnSurface::Other
+    } else {
+        OwnSurface::None
+    }
+}
+
+fn own_surface_of(hwnd: HWND) -> OwnSurface {
+    if hwnd.0.is_null() {
+        return OwnSurface::None;
+    }
+    // WebView2 content is a child window of another process; the root is ours.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
+    own_surface(
+        root.0 as isize,
+        pid,
+        std::process::id(),
+        crate::control_consent::panel_hwnd(),
+    )
+}
+
+/// How long after a remote press or key on a Petal window the sharer's
+/// controls stay closed to changes that widen what a controller may do.
+const REMOTE_PRESS_ON_PETAL_HOLD: Duration = Duration::from_secs(2);
+static REMOTE_PRESS_ON_PETAL: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn press_is_recent(at: Option<Instant>, now: Instant) -> bool {
+    at.is_some_and(|at| now.saturating_duration_since(at) < REMOTE_PRESS_ON_PETAL_HOLD)
+}
+
+/// Did a controller, not the sharer, just press something in a Petal window?
+pub(crate) fn petal_was_just_pressed_remotely() -> bool {
+    press_is_recent(*REMOTE_PRESS_ON_PETAL.lock_unpoisoned(), Instant::now())
+}
+
+/// Only the sharer answers the consent panel: a controller must never be able
+/// to press Allow on its own request.
+fn keep_off_consent(surface: OwnSurface) -> Result<(), String> {
+    match surface {
+        OwnSurface::None => Ok(()),
+        OwnSurface::Other => {
+            *REMOTE_PRESS_ON_PETAL.lock_unpoisoned() = Some(Instant::now());
+            Ok(())
+        }
+        OwnSurface::Consent => Err("pointer point belongs to another window".to_string()),
+    }
+}
+
+/// Checked right before a real mouse press at (px, py).
+fn guard_remote_press(px: i32, py: i32) -> Result<(), String> {
+    keep_off_consent(own_surface_of(unsafe {
+        WindowFromPoint(POINT { x: px, y: py })
+    }))
+}
+
+/// Checked right before real keys go to whatever is in front.
+fn guard_remote_keys() -> Result<(), String> {
+    keep_off_consent(own_surface_of(unsafe { GetForegroundWindow() }))
 }
 
 fn pointer_root_matches_target(
@@ -3389,6 +3484,39 @@ mod tests {
             body.contains("submit_inputs(&[mouse_input(up_flag, 0)], true)"),
             "the Up button release must still be submitted even at a covered point"
         );
+    }
+
+    #[test]
+    fn remote_input_never_reaches_the_consent_panel() {
+        // The panel itself, whoever owns the pid.
+        assert_eq!(own_surface(7, 1, 1, Some(7)), OwnSurface::Consent);
+        assert_eq!(own_surface(8, 1, 1, Some(7)), OwnSurface::Other);
+        assert_eq!(own_surface(8, 2, 1, Some(7)), OwnSurface::None);
+        // Before the panel exists nothing matches it, not even a null root.
+        assert_eq!(own_surface(0, 2, 1, None), OwnSurface::None);
+        assert!(keep_off_consent(OwnSurface::Consent).is_err());
+        assert!(keep_off_consent(OwnSurface::None).is_ok());
+
+        let now = Instant::now();
+        assert!(!press_is_recent(None, now));
+        assert!(press_is_recent(Some(now), now + Duration::from_millis(1999)));
+        assert!(!press_is_recent(Some(now), now + REMOTE_PRESS_ON_PETAL_HOLD));
+    }
+
+    #[test]
+    fn every_real_press_and_key_route_checks_petals_own_windows_first() {
+        let source = std::fs::read_to_string(file!()).expect("read self").replace('\r', "");
+        let body = |name: &str| {
+            let rest = source.split_once(&format!("\nfn {name}(")).expect("function present").1;
+            rest.split_once("\n}\n").expect("function end").0.to_string()
+        };
+        for name in ["replay_display_pointer", "replay_window_pointer_global"] {
+            let body = body(name);
+            let guard = body.find("guard_remote_press(px, py)?").expect("press is guarded");
+            let press = body.find("mouse_input(down_flag").expect("press present");
+            assert!(guard < press, "{name} must check before it presses");
+        }
+        assert_eq!(body("replay_display").matches("guard_remote_keys()?").count(), 2);
     }
 
     #[test]

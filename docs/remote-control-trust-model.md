@@ -133,6 +133,14 @@ enabled*.
   that warning briefly without deleting the grant or disabling forwarding.
   Sharer disable/revoke, controller release/disconnect, share teardown or
   replacement, and room teardown still end the session and release held input.
+- **Only the sharer answers the consent panel (Windows).** Remote presses are
+  real global input, and Petal's own windows float above what is shared, so a
+  controller could otherwise press Allow on its own question. Right before
+  every real press Petal checks which window is on top at that point, and
+  before keys on a screen share which window is in front; if it is the
+  `control-consent` panel, the press or key is refused as `occluded`.
+  Releases still go through, so nothing stays held. Petal's other windows can
+  be operated remotely where they are visible.
 - **No automatic mode escalation.** Window-share wheel performs a single
   cursor-preserving `SendMessageTimeoutW` route with no fallback when it fails;
   other window routes keep their foreground/point/target gates. A request for
@@ -250,7 +258,8 @@ enabled*.
   options menus. It is off for every new share, held in the native share
   record (so it ends with the share and is never saved), and only the
   sharer's own controls can change it: nothing on the wire sets, requests or
-  reveals it. All of them read and write that one record; the meeting window's
+  reveals it, and it cannot be turned on within 2 s of a controller's press or
+  key on one of Petal's own windows (it can always be turned off). All of them read and write that one record; the meeting window's
   switch covers every share that is live at that moment, and turns all of them
   off if any is on. While it is on, the switch is amber and labelled, and the
   collapsed meeting pill and the share's hover tab carry an amber marker. While it is on, a drop and the first fetch of a pull are

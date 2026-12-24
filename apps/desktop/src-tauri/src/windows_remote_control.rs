@@ -1592,6 +1592,20 @@ fn trusted_uia_text_provider(framework_id: &str) -> bool {
     )
 }
 
+/// Providers whose text fields are accepted only when the focused window itself
+/// proves to be a plain Win32 edit control without `ES_PASSWORD`.
+///
+/// Explorer's in-place rename box is a real `Edit` window that reports the
+/// framework of the DirectUI list around it. A second click on a file name
+/// opens that box, and every key and Copy was refused from then on. A field
+/// drawn by DirectUI itself has no such window and stays refused.
+fn uia_defers_to_win32_control(framework_id: &str) -> bool {
+    matches!(
+        framework_id.to_ascii_lowercase().as_str(),
+        "win32" | "directui"
+    )
+}
+
 fn reject_secure_field(target_hwnd: HWND, pid: u32) -> Result<(), String> {
     let uia_decision = with_uia(|uia| {
         let element = unsafe { uia.GetFocusedElement() }
@@ -1613,7 +1627,7 @@ fn reject_secure_field(target_hwnd: HWND, pid: u32) -> Result<(), String> {
             .to_string();
         if trusted_uia_text_provider(&framework_id) {
             Ok(Some(()))
-        } else if framework_id.eq_ignore_ascii_case("win32") {
+        } else if uia_defers_to_win32_control(&framework_id) {
             Ok(None)
         } else {
             Err("unsupported UIA text provider cannot prove secure-field state".to_string())
@@ -2832,6 +2846,18 @@ mod tests {
         assert!(trusted_uia_text_provider("WPF"));
         assert!(!trusted_uia_text_provider("Tk"));
         assert!(!trusted_uia_text_provider(""));
+    }
+
+    #[test]
+    fn explorer_rename_box_needs_a_plain_win32_edit_control() {
+        // DirectUI is never trusted by its name alone; the focused window decides.
+        assert!(!trusted_uia_text_provider("DirectUI"));
+        assert!(uia_defers_to_win32_control("DirectUI"));
+        assert!(uia_defers_to_win32_control("Win32"));
+        assert!(!uia_defers_to_win32_control("Tk"));
+        assert!(!uia_defers_to_win32_control(""));
+        assert!(!trusted_win32_text_control("DirectUIHWND", 0));
+        assert!(!trusted_win32_text_control("Edit", 0x0020));
     }
 
     #[test]

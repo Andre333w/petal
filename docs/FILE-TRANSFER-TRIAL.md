@@ -55,4 +55,5 @@ Select-String -Path "$env:APPDATA\Petal\logs\petal.log*" -Pattern "file-transfer
 | `no answer to a drop request` on C | S runs an older Petal, or left |
 | `paste read failed: timed-out` on C | The connection stalled, or nobody answered |
 | `file-list-on-non-windows-host` on S | S is not on Windows; copying files from it is not supported |
+| `copy for window ... failed: shortcut-not-delivered` on S, alone or with `unsupported UIA text provider` | A build without the rename-box fix: a second click on the file's name had opened Explorer's rename box, where Petal refuses keys. S presses Esc, or C clicks an empty part of the folder; then C clicks the file's row beside its name. With the fix, Copy in the rename box of a shared window copies the name |
 | `copy for window ... failed: clipboard-unavailable` on S, or no line about the copy on S at all | On older builds: nothing had been copied since sign-in, on S in the first case, on C in the second. Copy any text once on both computers and try again |

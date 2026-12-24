@@ -553,6 +553,11 @@ fn spawn_send(
     });
 }
 
+/// While a paste takes nothing, the host hears from us this often (well within
+/// its 30 s limit for a silent receiver), for at most [PAUSE_LIMIT].
+const PAUSE_SIGN_OF_LIFE: Duration = Duration::from_secs(10);
+const PAUSE_LIMIT: Duration = crate::remote_file_lazy::HOST_OFFER_TTL;
+
 /// How long a new read waits for a cancelled send of the same file to stop.
 const SEND_STOP_WAIT: Duration = Duration::from_secs(3);
 
@@ -1022,12 +1027,29 @@ pub(super) async fn on_pull_file(
             break Some("size-mismatch");
         }
         if listening {
-            let sent =
-                tokio::time::timeout(CHUNK_IDLE_TIMEOUT, tx.send(SlotMsg::Chunk(chunk.to_vec())))
-                    .await;
-            // The paste target went away (or stopped reading): keep draining
-            // so the stream ends cleanly, but stop buffering.
-            listening = matches!(sent, Ok(Ok(())));
+            let waiting_since = Instant::now();
+            let handing = tx.send(SlotMsg::Chunk(chunk.to_vec()));
+            tokio::pin!(handing);
+            // The paste target went away (or paused for too long): keep
+            // draining so the stream ends cleanly, but stop buffering.
+            listening = loop {
+                match tokio::time::timeout(PAUSE_SIGN_OF_LIFE, &mut handing).await {
+                    Ok(sent) => break sent.is_ok(),
+                    Err(_)
+                        if waiting_since.elapsed() >= PAUSE_LIMIT || !generation.is_current() =>
+                    {
+                        break false;
+                    }
+                    // Explorer is paused or asks its user something. Repeat the
+                    // last position so the host does not take us for dead.
+                    Err(_) => {
+                        controller_offers()
+                            .lock_unpoisoned()
+                            .note_read(&operation_id, Instant::now());
+                        file_drop::send_ack(app, sender, &operation_id, index, handed);
+                    }
+                }
+            };
             if listening {
                 // Acknowledge what the paste took, so the host keeps its pace.
                 handed += chunk.len() as u64;

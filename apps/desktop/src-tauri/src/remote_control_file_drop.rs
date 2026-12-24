@@ -1496,6 +1496,8 @@ async fn on_file(
 /// receiver itself can move its window.
 struct FlowState {
     acked: std::sync::atomic::AtomicU64,
+    /// How many acks came, also those that moved nothing (a paused paste).
+    heard: std::sync::atomic::AtomicU64,
     notify: tokio::sync::Notify,
 }
 
@@ -1515,7 +1517,29 @@ fn on_ack(sender: &str, body: &[u8]) {
     if let Some(flow) = flows().lock_unpoisoned().get(&key) {
         flow.acked
             .fetch_max(ack.received, std::sync::atomic::Ordering::Relaxed);
+        flow.heard
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         flow.notify.notify_one();
+    }
+}
+
+/// How long a sender with a full window waits for a silent receiver. Any ack
+/// counts as a sign of life, also one that repeats the last position.
+struct StallClock {
+    since: Instant,
+    heard: u64,
+}
+
+impl StallClock {
+    fn new(heard: u64, now: Instant) -> Self {
+        Self { since: now, heard }
+    }
+
+    fn stalled(&mut self, heard: u64, now: Instant) -> bool {
+        if heard != self.heard {
+            *self = Self::new(heard, now);
+        }
+        now.saturating_duration_since(self.since) >= FLOW_STALL_TIMEOUT
     }
 }
 
@@ -1999,6 +2023,7 @@ pub(super) async fn send_file_stream(
     let flow_state = flow.then(|| {
         let state = std::sync::Arc::new(FlowState {
             acked: std::sync::atomic::AtomicU64::new(0),
+            heard: std::sync::atomic::AtomicU64::new(0),
             notify: tokio::sync::Notify::new(),
         });
         flows()
@@ -2073,9 +2098,10 @@ async fn send_file_stream_inner(
     while remaining > 0 {
         if let Some(flow) = flow {
             let sent = size - remaining;
-            let stalled_since = Instant::now();
+            let heard = || flow.heard.load(std::sync::atomic::Ordering::Relaxed);
+            let mut clock = StallClock::new(heard(), Instant::now());
             while flow_must_wait(sent, flow.acked.load(std::sync::atomic::Ordering::Relaxed)) {
-                if stalled_since.elapsed() >= FLOW_STALL_TIMEOUT {
+                if clock.stalled(heard(), Instant::now()) {
                     let _ = writer.close_with_reason("timed-out").await;
                     return Err("timed-out");
                 }
@@ -2429,6 +2455,15 @@ mod tests {
     #[test]
     fn a_sender_never_runs_more_than_the_window_ahead_of_the_acks() {
         assert!(!flow_must_wait(0, 0));
+        // A paused receiver repeats its position; only silence is a stall.
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut clock = StallClock::new(3, start);
+        assert!(!clock.stalled(3, at(29)));
+        assert!(!clock.stalled(4, at(29)));
+        assert!(!clock.stalled(4, at(58)));
+        assert!(clock.stalled(4, at(59)));
+
         assert!(!flow_must_wait(FLOW_WINDOW - 1, 0));
         assert!(flow_must_wait(FLOW_WINDOW, 0));
         assert!(!flow_must_wait(FLOW_WINDOW, FLOW_ACK_EVERY));

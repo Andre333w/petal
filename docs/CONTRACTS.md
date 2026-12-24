@@ -1244,7 +1244,9 @@ host after writing to disk, the controller after handing bytes to the paste,
 at least every 256 KiB and at the end. A sender that knows its receiver
 speaks it (the host's approval carries `"flow": 1`; a controller's `fetch`
 carries `"flow": 1`) never has more than 1 MiB of a file sent and not yet
-acknowledged, and gives up after 30 s without an acknowledgement. Without the
+acknowledged, and gives up after 30 s without an acknowledgement. A controller
+whose paste is paused repeats its last `ack` every 10 s, for up to 10 min, and
+any `ack` restarts those 30 s. Without the
 field (an older peer) the sender keeps the old fixed pace. Unbounded sending
 was a real failure: the SFU drops a receiver whose data channel buffer
 overflows ("data channel buffer is full"), which ended the whole session.

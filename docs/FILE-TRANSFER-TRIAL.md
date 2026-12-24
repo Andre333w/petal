@@ -41,7 +41,8 @@ branches. On an older build, note the result and go on.
 
 Write down the case, the time and what each side showed, and keep
 the `petal.log` files in `%APPDATA%\Petal\logs` from **both** computers. This prints the
-relevant part (it holds counts and reasons, no file names):
+relevant part (it holds counts and reasons, no file names; it does not look into
+older logs already packed as `.gz`):
 
 ```powershell
 Select-String -Path "$env:APPDATA\Petal\logs\petal.log*" -Pattern "file-transfer", "copy (request )?for window" | Select-Object -Last 60 | ForEach-Object Line
@@ -54,4 +55,4 @@ Select-String -Path "$env:APPDATA\Petal\logs\petal.log*" -Pattern "file-transfer
 | `no answer to a drop request` on C | S runs an older Petal, or left |
 | `paste read failed: timed-out` on C | The connection stalled, or nobody answered |
 | `file-list-on-non-windows-host` on S | S is not on Windows; copying files from it is not supported |
-| `copy for window ... failed: clipboard-unavailable` on S, or Ctrl+C in S's window does nothing at all | On older builds: nothing had been copied on that computer since sign-in. Copy any text there once and try again |
+| `copy for window ... failed: clipboard-unavailable` on S, or no line about the copy on S at all | On older builds: nothing had been copied since sign-in, on S in the first case, on C in the second. Copy any text once on both computers and try again |

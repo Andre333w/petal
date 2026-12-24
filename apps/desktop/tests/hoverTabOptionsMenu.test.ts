@@ -122,6 +122,17 @@ test('the hover tab reads free file transfer from the native share on every menu
   assert.match(hoverTabSource, /COMMANDS\.setShareFreeFileTransfer, \{ windowId, enabled \}/);
 });
 
+test('the hover tab reads the control mode and the control lock from the native share', () => {
+  assert.match(hoverTabSource, /invoke<ShareControlMode>\(COMMANDS\.shareControlMode, \{ windowId \}\)/);
+  assert.match(hoverTabSource, /invoke<boolean>\(COMMANDS\.shareRemoteControlAllowed, \{ windowId \}\)/);
+  // On every new shared target once its share exists, and again right before
+  // the menu is built. An unshared window never shows another one's lock.
+  assert.match(hoverTabSource, /if \(pending\) return;\s+if \(currentWindowId !== null && isShared\)/);
+  assert.match(hoverTabSource, /else shareRemoteControlAllowed = true;/);
+  assert.match(hoverTabSource, /currentWindowId !== null && isShared\) void refreshShareControl\(currentWindowId\)/);
+  assert.match(hoverTabSource, /if \(isShared && !pending\) await refreshShareControl\(menuWindowId\)/);
+});
+
 test('share audio is default-off, checked only from native state, and explicit about scope', () => {
   const fresh = buildHoverTabMenuEntries('automatic', true);
   // Unavailable is a DISABLED state, never appended copy: appending

@@ -201,6 +201,7 @@ export const COMMANDS = {
   shareOverlayDrawActive: 'share_overlay_draw_active',
   shareWindow: 'share_window',
   setShareControlMode: 'set_share_control_mode',
+  shareControlMode: 'share_control_mode',
   setShareRemoteControlAllowed: 'set_share_remote_control_allowed',
   shareRemoteControlAllowed: 'share_remote_control_allowed',
   setShareFreeFileTransfer: 'set_share_free_file_transfer',
@@ -2099,6 +2100,7 @@ export interface CommandArgs {
   [COMMANDS.toggleRegionShare]: { windowLabel: string; color?: string };
   [COMMANDS.shareWindow]: { windowId: number; color?: string; controlMode?: string };
   [COMMANDS.setShareControlMode]: { windowId: number; controlMode?: string };
+  [COMMANDS.shareControlMode]: { windowId: number };
   [COMMANDS.setShareRemoteControlAllowed]: { windowId: number; allowed: boolean };
   [COMMANDS.shareRemoteControlAllowed]: { windowId: number };
   [COMMANDS.setShareFreeFileTransfer]: { windowId: number; enabled: boolean };
@@ -2249,6 +2251,7 @@ export interface CommandReturns {
   [COMMANDS.remoteControlAnswerFileDrop]: boolean;
   [COMMANDS.setShareFreeFileTransfer]: boolean;
   [COMMANDS.shareFreeFileTransfer]: boolean;
+  [COMMANDS.shareControlMode]: ShareControlMode;
   [COMMANDS.freeFileTransferSummary]: FreeFileTransferSummary | null;
   [COMMANDS.setAllSharesFreeFileTransfer]: FreeFileTransferSummary | null;
   [COMMANDS.setRegionFreeFileTransfer]: RegionViewOptionsState;

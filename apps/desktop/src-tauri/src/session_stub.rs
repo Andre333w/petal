@@ -3400,6 +3400,16 @@ pub async fn set_share_control_mode(
     set_share_control_mode_for_window(&app, state.inner(), window_id, requested_mode).await
 }
 
+/// The live control mode of one share, for the sharer's share menu. A share
+/// that is gone answers cursor-preserving, a Petal View region full control.
+#[tauri::command]
+pub fn share_control_mode(
+    state: tauri::State<'_, SessionState>,
+    window_id: u32,
+) -> crate::remote_control_core::RemoteControlMode {
+    state.control_mode_for(window_id)
+}
+
 /// The on-screen region WGC actually captures for a shared window: the
 /// window's true visible content minus the invisible DWM resize borders.
 /// The item-vs-client relationship INVERTS by chrome style (observed live):

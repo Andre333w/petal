@@ -1909,6 +1909,7 @@ pub fn run() {
             remote_control::remote_control_answer_escalation,
             session::share_window,
             session::set_share_control_mode,
+            session::share_control_mode,
             session::shared_window_ids,
             // Windows hover tab: same wire contract as the macOS hover-tab
             // commands.

@@ -28,6 +28,7 @@
     RemoteControlStatus,
     ShareAudioState,
     ShareCaptureOptions,
+    ShareControlMode,
     ShareControlModeChanged,
     ShareFreeFileTransferChanged,
     SharePriority,
@@ -79,7 +80,7 @@
   // Sharer-side live control-mode for the hovered shared window. Ordinary
   // HWND shares default to cursor-preserving; display-like shares are forced
   // to full control by the backend and UI.
-  let shareControlMode = $state<'cursorPreserving' | 'fullControl'>('cursorPreserving');
+  let shareControlMode = $state<ShareControlMode>('cursorPreserving');
   let menuPending = $state(false);
   let drawActive = $state(false);
   let perimeterPosition = $state(3 / 8);
@@ -120,6 +121,29 @@
       .then((enabled) => noteFreeTransfer(windowId, enabled))
       .catch(() => {});
   });
+
+  // The control mode and the remote-control lock are per share, but this page
+  // keeps one value of each, for the hovered window. Read them back whenever
+  // the tab targets a shared window and before the menu opens; otherwise the
+  // menu shows the choice made for another window. `isShared` is optimistic
+  // while a share starts, so wait for the native share to exist.
+  $effect(() => {
+    if (pending) return;
+    if (currentWindowId !== null && isShared) void refreshShareControl(currentWindowId);
+    else shareRemoteControlAllowed = true;
+  });
+
+  async function refreshShareControl(windowId: number) {
+    const [allowed, mode] = await Promise.all([
+      invoke<boolean>(COMMANDS.shareRemoteControlAllowed, { windowId }).catch(() => null),
+      isWindows()
+        ? invoke<ShareControlMode>(COMMANDS.shareControlMode, { windowId }).catch(() => null)
+        : null
+    ]);
+    if (currentWindowId !== windowId) return;
+    if (allowed !== null) shareRemoteControlAllowed = allowed;
+    if (mode !== null) shareControlMode = mode;
+  }
 
   function noteFreeTransfer(windowId: number, enabled: boolean) {
     const next = new Set(untrack(() => freeTransferWindows));
@@ -965,6 +989,7 @@
     let liveSlateRemainingS: number | null = null;
     let freeFileTransfer: boolean | null = null;
     if (menuWindowId !== null) {
+      if (isShared && !pending) await refreshShareControl(menuWindowId);
       liveAction = await invoke<LiveMenuAction | null>(COMMANDS.streamMenuAction, {
         windowId: menuWindowId
       }).catch(() => null);

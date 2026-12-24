@@ -5789,8 +5789,7 @@ fn execute_host_clipboard_copy(
     }
     let deadline = Instant::now() + remote_clipboard::REMOTE_COPY_OBSERVATION_DEADLINE;
     if let Err(error) = run_clipboard_shortcut(app, message.clone(), ClipboardShortcut::Copy) {
-        let _ = error;
-        fail("shortcut-not-delivered");
+        fail(&format!("shortcut-not-delivered ({error})"));
         return None;
     }
     loop {

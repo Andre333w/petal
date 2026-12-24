@@ -127,6 +127,17 @@ fn take_expected_pull(
     }
 }
 
+/// The host cannot offer what our recent Copy selected: spend the expectation
+/// and return the window the Copy was made in.
+fn take_refused_pull(operation_id: &str, owner: &str, now: Instant) -> Option<u32> {
+    let mut map = expected_pulls().lock_unpoisoned();
+    let ours = map
+        .get(operation_id)
+        .is_some_and(|e| e.deadline > now && e.owner == owner);
+    ours.then(|| map.remove(operation_id).map(|e| e.window_id))
+        .flatten()
+}
+
 /// Room left / all grants dropped: forget every offer on both sides.
 pub(crate) fn clear_all() {
     host_offers().lock_unpoisoned().clear();
@@ -188,6 +199,19 @@ pub(crate) fn host_offer_pull(
         refuse("not-authorized");
         return;
     }
+    // From here on the controller hears why its Copy brings nothing: its
+    // clipboard keeps the old content, and a paste would silently give that.
+    let refuse = |reason: &'static str| {
+        refuse(reason);
+        let app = app.clone();
+        let controller = controller_id.to_string();
+        let operation = operation_id.to_string();
+        tauri::async_runtime::spawn(async move {
+            let _ =
+                file_drop::send_answer_for(&app, &controller, &operation, false, Some(reason), None)
+                    .await;
+        });
+    };
     // Before touching the disk: a selection of thousands is refused at once.
     if paths.len() > rft::MAX_FILES_PER_REQUEST {
         refuse(rft::FileTransferError::TooManyFiles.code());
@@ -1076,9 +1100,17 @@ pub(super) async fn on_pull_file(
     }
 }
 
-/// An answer to a fetch: the host refused the offer (or one file of it).
-/// Returns true if it concerned our offer.
+/// An answer to a fetch: the host refused the offer (or one file of it), or it
+/// could not offer what our Copy selected. Returns true if it concerned us.
 pub(super) fn controller_on_answer(app: &AppHandle, sender: &str, answer: &DropAnswer) -> bool {
+    if !answer.accepted {
+        if let Some(window_id) = take_refused_pull(&answer.operation_id, sender, Instant::now()) {
+            let reason = file_drop::known_reason(answer.reason.as_deref());
+            log::info!("file-transfer: host has no offer for a Copy in window {window_id}: {reason}");
+            emit_pull_denied(app, window_id, sender, &answer.operation_id, reason);
+            return true;
+        }
+    }
     let mut offers = controller_offers().lock_unpoisoned();
     let Some(offer) = offers
         .current(Instant::now())
@@ -1102,21 +1134,31 @@ pub(super) fn controller_on_answer(app: &AppHandle, sender: &str, answer: &DropA
     );
     fail_slots(slots, reason);
     if answer.index.is_none() {
-        file_drop::emit_status(
-            app,
-            FileDropStatus {
-                role: "viewer",
-                window_id: offer.window_id,
-                peer_identity: sender.to_string(),
-                operation_id: answer.operation_id.clone(),
-                status: "pullDenied",
-                file_count: 0,
-                reason: Some(reason),
-                total_count: None,
-            },
-        );
+        emit_pull_denied(app, offer.window_id, sender, &answer.operation_id, reason);
     }
     true
+}
+
+fn emit_pull_denied(
+    app: &AppHandle,
+    window_id: u32,
+    host: &str,
+    operation_id: &str,
+    reason: &'static str,
+) {
+    file_drop::emit_status(
+        app,
+        FileDropStatus {
+            role: "viewer",
+            window_id,
+            peer_identity: host.to_string(),
+            operation_id: operation_id.to_string(),
+            status: "pullDenied",
+            file_count: 0,
+            reason: Some(reason),
+            total_count: None,
+        },
+    );
 }
 
 #[cfg(test)]
@@ -1149,6 +1191,22 @@ mod tests {
             take_expected_pull(op, "host", 1, "t", 10),
             Err("unexpected"),
             "one manifest per Copy"
+        );
+    }
+
+    #[test]
+    fn a_copy_the_host_cannot_offer_is_reported_once_and_only_by_that_host() {
+        let op = "dddddddddddddddddddddddddddddddd";
+        expect_pull(op, "host", 5, "t", 10);
+        let now = Instant::now();
+        assert_eq!(take_refused_pull(op, "intruder", now), None);
+        assert_eq!(take_refused_pull(op, "host", now + EXPECTED_PULL_TTL * 2), None);
+        assert_eq!(take_refused_pull(op, "host", now), Some(5));
+        assert_eq!(take_refused_pull(op, "host", now), None);
+        assert_eq!(
+            take_expected_pull(op, "host", 5, "t", 10),
+            Err("unexpected"),
+            "no manifest can follow a refusal"
         );
     }
 

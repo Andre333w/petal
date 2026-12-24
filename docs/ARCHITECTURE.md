@@ -452,6 +452,12 @@ reachable in-window context menu, toolbar, or dropdown for both operations.
 Browser peers ignore this native-only request/topic, and generic `kind: "text"`
 continues to serve IME/composed input and existing harness behavior.
 
+Files are a separate path on `petal.remote-control.file-transfer`:
+`remote_file_transfer.rs` and `remote_file_lazy.rs` hold the rules,
+`remote_control_file_drop.rs` and `remote_control_file_pull.rs` the room wiring,
+`windows_drop_target.rs` and `windows_file_clipboard.rs` the Windows shell side.
+Keyboard Paste never carries local files to the host; drag and drop does.
+
 ## Cross-language contracts
 
 Slug/room-name derivation, track names (`petal-window-*`/`petal-camera-*`),

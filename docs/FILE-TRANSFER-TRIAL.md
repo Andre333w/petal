@@ -23,7 +23,7 @@ there is time; cases marked **2 windows** or **screen** need the setup they name
 | 3 | C drags three files onto `Sub`. | One question for all three; they land in `Sub`. |
 | 4 | C drags a file, S presses **Deny**. Then again, and S does not answer for 30 s. | Nothing is saved. C is told "declined", then "did not answer". |
 | 5 | C drags a folder. | Refused on C: "folders cannot be sent yet". |
-| 6 | C clicks the text file in S's window, Ctrl+C, then Ctrl+V in a folder **on C's own computer**. S presses **Allow**. | No question at the Copy, one at the paste. The file on C is identical. |
+| 6 | C selects a folder in S's window and presses Ctrl+C. Then C clicks the text file in S's window, Ctrl+C, then Ctrl+V in a folder **on C's own computer**. S presses **Allow**. | The folder: C is told folders cannot be sent yet. The file: no question at the Copy, one at the paste, and an identical file on C. |
 | 7 | As 6 with the 200 MB file. While it copies, C right-clicks on its own desktop. | The menu opens at once. The copy finishes. S's window can still be controlled meanwhile. |
 | 8 | As 7, but C cancels Explorer's copy window half way, then pastes again. | The second paste starts within a second or two and finishes. |
 | 9 | C copies a file in S's window and presses Ctrl+V **in S's window**. | S's Explorer makes its own copy. No question. |

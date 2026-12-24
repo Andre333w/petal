@@ -189,6 +189,8 @@ test('file-drop code never logs names or paths', () => {
 test('pull (feature 2): lazy clipboard, one consent per offer at the first paste', () => {
   assert.equal(fileDropViewerMessage(status('pullDenied', { reason: 'consent-denied' })), 'The sharer declined to share the copied files.');
   assert.equal(fileDropViewerMessage(status('pullDenied', { reason: 'consent-timed-out' })), 'The sharer did not answer the copy request.');
+  assert.equal(fileDropViewerMessage(status('pullDenied', { reason: 'not-a-file' })), 'The copied files could not be shared: folders cannot be sent yet.');
+  assert.equal(fileDropViewerMessage(status('pullDenied', { reason: 'refused' })), 'The copied files could not be shared.');
   assert.match(consentRoute, /current\?\.kind === 'fileDrop' \|\| current\?\.kind === 'filePull'/);
   assert.match(consentRoute, /pasted \{fileDrop\.files\.length === 1/);
   const pullRs = read('../src-tauri/src/remote_control_file_pull.rs');

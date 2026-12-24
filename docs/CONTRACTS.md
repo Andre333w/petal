@@ -1152,7 +1152,8 @@ Native desktop clients add one plain-text clipboard extension without changing
   file-promise, and other actual file clipboard formats are rejected before any
   companion path text is read; path-looking text copied as ordinary text is
   allowed. Text is never truncated.
-- A Copy succeeds only by delivering its targeted response stream. Paste is
+- A text Copy succeeds only by delivering its targeted response stream; a Copy
+  of files on a Windows host answers with a file `offer` instead (below). Paste is
   one-way and has no success or failure acknowledgement, result packet, retry,
   queue, restoration, or retained transaction. Existing remote-control grant,
   sender, target-owner, application-window, and room-generation checks remain
@@ -1164,8 +1165,9 @@ Native desktop clients add one plain-text clipboard extension without changing
 
 #### Native file-drop extension (file transfer, stage 1)
 
-Native desktop clients may drop local files onto a remote share. Everything
-rides targeted reliable LiveKit byte streams on
+Windows desktop clients may drop local files onto a remote share (a macOS
+client cannot drop yet; a macOS host receives drops into `Downloads/Petal`).
+Everything rides targeted reliable LiveKit byte streams on
 `petal.remote-control.file-transfer`; the stream attribute `kind` selects the
 step and every other attribute set is exact:
 
@@ -1173,7 +1175,8 @@ step and every other attribute set is exact:
   attributes `kind`, `windowId`, `grantToken`): `{operationId, files: [{name,
   size}]}` with a 32-lowercase-hex `operationId`, 1–100 files, ≤ 512 MiB per
   file, ≤ 2 GiB per request, names that are a single plain path component
-  (no separators, `..`, `:`, control characters, Windows reserved names or
+  (at most 255 UTF-8 bytes; no `/ \ : * ? " < > |`, control or invisible
+  formatting characters, `.`/`..`, Windows reserved names, leading space or
   trailing dot/space; case-insensitive duplicates refused). Names are never
   rewritten: an invalid name refuses the whole request. An optional
   `point: {x, y}` (feature 3; each finite and within 0..=1, else the request
@@ -1193,7 +1196,8 @@ step and every other attribute set is exact:
 - The host writes to `Downloads/Petal` by default, or (Windows, only when the
   request has a `point`) to the folder under that point inside what is
   shared: the Explorer folder of the window or its tab, a sub-folder under the
-  cursor, or the Desktop; a window share never targets another window. The
+  cursor (not when a file there may be shown under the same name because its
+  extension is hidden: then the open folder), or the Desktop; a window share never targets another window. The
   host resolves this BEFORE asking and shows the real destination in its own
   consent prompt (`destination` in the local `control-consent-requested`
   event); if the folder is gone after approval the answer is `no-destination`.
@@ -1231,7 +1235,9 @@ longer only refused, but it also moves nothing and asks nobody:
    one file, its `index`.
 4. `revoke` (controller → host, JSON, same attributes; body `{operationId}`)
    is sent when the controller's clipboard no longer holds the offer and no
-   paste of it is still running. The host then stops its files in flight.
+   paste of it is running (no read waiting and none in the last 30 s), and also
+   when the remote window is gone or nothing has read the offer for 10 min. The
+   host then stops its files in flight and takes down a still-open question.
 
 5. `cancel` (controller → host, same attributes as `fetch`, body
    `{operationId, index}`) is sent when the paste lets go of a file before
@@ -1250,6 +1256,20 @@ any `ack` restarts those 30 s. Without the
 field (an older peer) the sender keeps the old fixed pace. Unbounded sending
 was a real failure: the SFU drops a receiver whose data channel buffer
 overflows ("data channel buffer is full"), which ended the whole session.
+
+Limits and timers. 100 files, 512 MiB per file, 2 GiB per batch, control bodies
+64 KiB. A drop is refused with `too-many-pending` while 3 questions from that
+controller are open. Folder lookup 1.5 s, then `Downloads/Petal`. Question 30 s;
+a viewer with no `answer` after 45 s reports `consent-timed-out` (also with an
+older host). An approved drop with no progress for 15 min is forgotten. A file
+stream that stalls for 30 s fails. A paste waits 60 s for the first bytes and
+30 s between chunks. A denied or unanswered `filePull` stays denied for that
+offer: copy again.
+
+A Copy whose selection cannot be offered (a folder, more than 100 files, over
+the size limits, a refused name) is answered with `accepted: false`, the Copy's
+`operationId` and the reason, so the controller can say why its clipboard did
+not change. An older controller ignores that answer.
 
 After each dropped file the host sends `result` (host → viewer, JSON, only a
 `kind` attribute; body `{operationId, index, saved, reason?}` with a closed

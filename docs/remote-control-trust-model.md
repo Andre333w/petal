@@ -133,6 +133,11 @@ enabled*.
   that warning briefly without deleting the grant or disabling forwarding.
   Sharer disable/revoke, controller release/disconnect, share teardown or
   replacement, and room teardown still end the session and release held input.
+- **Only the sharer answers the consent panel (Windows).** Right before every
+  real press Petal checks which window is on top at that point, and before keys
+  on a screen share which window is in front. If it is the `control-consent`
+  panel, the press or key is refused as `occluded`. Releases still go through,
+  so nothing stays held.
 - **No automatic mode escalation.** Window-share wheel performs a single
   cursor-preserving `SendMessageTimeoutW` route with no fallback when it fails;
   other window routes keep their foreground/point/target gates. A request for

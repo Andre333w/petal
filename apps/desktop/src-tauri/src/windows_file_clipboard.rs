@@ -10,23 +10,25 @@
 //! whether our object is still the clipboard owner; when it is not (the user
 //! copied something else), the offer is dropped and the host is told.
 //!
-//! The paste target calls the stream from this STA thread, so a blocking read
-//! blocks the pump: reads are bounded (consent wait + stream idle, see
+//! The paste target calls the stream from this STA thread, so a waiting read
+//! keeps pumping messages (other programs may ask the clipboard meanwhile).
+//! Reads are bounded (consent wait + stream idle, see
 //! [crate::remote_file_lazy]) and every failure is an HRESULT error, never a
 //! hang. The rules are in the pure module; this file is only the COM shell.
 //! Logs carry counts and closed reason codes, never names.
 
 use std::mem::ManuallyDrop;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use tauri::AppHandle;
 use windows::core::{implement, w, Interface, Ref, Result as WinResult, HRESULT};
 use windows::Win32::Foundation::{
     GlobalFree, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_FAIL, E_NOTIMPL, E_POINTER, LPARAM,
-    OLE_E_ADVISENOTSUPPORTED, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION, STG_E_READFAULT, S_OK,
-    WPARAM,
+    OLE_E_ADVISENOTSUPPORTED, STG_E_ACCESSDENIED, STG_E_INUSE, STG_E_INVALIDFUNCTION,
+    STG_E_READFAULT, S_OK, WPARAM,
 };
 use windows::Win32::System::Com::{
     IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA,
@@ -40,8 +42,8 @@ use windows::Win32::System::Ole::{OleInitialize, OleSetClipboard, DROPEFFECT_COP
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::SHCreateStdEnumFmtEtc;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, PostThreadMessageW,
-    TranslateMessage, MSG, PM_REMOVE, QS_ALLINPUT, WM_APP, WM_QUIT,
+    DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage,
+    PostThreadMessageW, TranslateMessage, MSG, PM_REMOVE, QS_ALLINPUT, WM_APP, WM_QUIT,
 };
 
 use crate::remote_control::file_pull;
@@ -62,6 +64,11 @@ enum Command {
     },
     /// Clear our object from the clipboard (only if still ours); None = any.
     Clear(Option<String>),
+    /// Is the object of this offer the clipboard right now?
+    AskCurrent {
+        offer_id: String,
+        reply: Sender<bool>,
+    },
 }
 
 struct StaThread {
@@ -140,6 +147,63 @@ fn is_current(data: &IDataObject) -> bool {
     unsafe { OleIsCurrentClipboard(data.as_raw()) == S_OK }
 }
 
+/// Dispatch everything waiting in this thread's queue; false after WM_QUIT.
+fn pump_messages() -> bool {
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                return false;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    true
+}
+
+/// Wakes a thread that waits in [recv_pumping] by posting it a message.
+struct ThreadWaker(u32);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        unsafe {
+            let _ = PostThreadMessageW(self.0, WM_APP, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Wait up to `wait` for the next item while still answering COM calls and
+/// window messages. A paste may wait a minute for the sharer's answer; a
+/// blocked apartment would freeze every program that looks at the clipboard
+/// meanwhile, such as Explorer opening a context menu. None = timed out.
+fn recv_pumping<T>(
+    rx: &mut tokio::sync::mpsc::Receiver<T>,
+    wait: Duration,
+) -> Option<Option<T>> {
+    let waker = Waker::from(Arc::new(ThreadWaker(unsafe { GetCurrentThreadId() })));
+    let mut context = Context::from_waker(&waker);
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Poll::Ready(item) = rx.poll_recv(&mut context) {
+            return Some(item);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let slice = left.min(Duration::from_millis(PUMP_WAIT_MS.into()));
+        unsafe {
+            MsgWaitForMultipleObjects(None, false, slice.as_millis().max(1) as u32, QS_ALLINPUT)
+        };
+        if !pump_messages() {
+            // Leave the quit for the thread's own loop.
+            unsafe { PostQuitMessage(0) };
+            return Some(None);
+        }
+    }
+}
+
 fn thread_main(rx: Receiver<Command>, ready: Sender<Option<u32>>) {
     if unsafe { OleInitialize(None) }.is_err() {
         let _ = ready.send(None);
@@ -149,16 +213,9 @@ fn thread_main(rx: Receiver<Command>, ready: Sender<Option<u32>>) {
     let mut current: Option<Current> = None;
     let mut last_poll = Instant::now();
     'run: loop {
-        unsafe {
-            MsgWaitForMultipleObjects(None, false, PUMP_WAIT_MS, QS_ALLINPUT);
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == WM_QUIT {
-                    break 'run;
-                }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+        unsafe { MsgWaitForMultipleObjects(None, false, PUMP_WAIT_MS, QS_ALLINPUT) };
+        if !pump_messages() {
+            break 'run;
         }
         while let Ok(command) = rx.try_recv() {
             match command {
@@ -184,6 +241,12 @@ fn thread_main(rx: Receiver<Command>, ready: Sender<Option<u32>>) {
                             file_pull::controller_offer_lost(&app, &offer_id);
                         }
                     }
+                }
+                Command::AskCurrent { offer_id, reply } => {
+                    let ours = current
+                        .as_ref()
+                        .is_some_and(|c| c.offer_id == offer_id && is_current(&c.data));
+                    let _ = reply.send(ours);
                 }
                 Command::Clear(offer) => {
                     let matches = current
@@ -228,21 +291,37 @@ fn clear_if_ours(data: &IDataObject) {
 }
 
 /// The offer we last put on the clipboard and the clipboard's sequence number
-/// right after: any later change (a local Copy) moves the number on.
+/// right after. A local Copy moves the number on, but so does a program that
+/// makes Windows render one of our delayed formats (a clipboard manager).
 fn published() -> &'static Mutex<Option<(String, u32)>> {
     static P: OnceLock<Mutex<Option<(String, u32)>>> = OnceLock::new();
     P.get_or_init(|| Mutex::new(None))
 }
 
+const ASK_CURRENT_WAIT: Duration = Duration::from_millis(300);
+
 /// Is the clipboard still exactly the manifest of `offer_id` we published?
-/// Checked from any thread, without waiting for the ownership poll.
+/// Checked from any thread, without waiting for the ownership poll. Do not hold
+/// a lock the clipboard thread takes (the offers): it may have to answer.
 pub(crate) fn still_published(offer_id: &str) -> bool {
     let current = clipboard_win::seq_num().map(|seq| seq.get());
-    published_matches(
+    if published_matches(
         published().lock().unwrap_or_else(|e| e.into_inner()).as_ref(),
         offer_id,
         current,
-    )
+    ) {
+        return true;
+    }
+    // The number moved: replaced, or only rendered? Only OLE can tell.
+    let (reply, answer) = mpsc::channel();
+    let asked = send(
+        Command::AskCurrent {
+            offer_id: offer_id.to_string(),
+            reply,
+        },
+        false,
+    );
+    asked.is_ok() && answer.recv_timeout(ASK_CURRENT_WAIT).unwrap_or(false)
 }
 
 fn published_matches(published: Option<&(String, u32)>, offer_id: &str, current: Option<u32>) -> bool {
@@ -251,7 +330,11 @@ fn published_matches(published: Option<&(String, u32)>, offer_id: &str, current:
 
 #[cfg(test)]
 mod tests {
-    use super::published_matches;
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SendMessageTimeoutW, HWND_MESSAGE, SMTO_ABORTIFHUNG,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_NULL,
+    };
 
     #[test]
     fn only_the_untouched_published_offer_counts_as_ours() {
@@ -261,6 +344,56 @@ mod tests {
         assert!(!published_matches(Some(&p), "other", Some(7)));
         assert!(!published_matches(None, "op", Some(7)));
         assert!(!published_matches(Some(&p), "op", None));
+    }
+
+    #[test]
+    fn a_waiting_read_still_answers_other_programs() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u8>(1);
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create test window");
+        let raw = window.0 as isize;
+        // Another thread calls into this one; only then does the item arrive.
+        let caller = std::thread::spawn(move || {
+            let answered = unsafe {
+                SendMessageTimeoutW(
+                    windows::Win32::Foundation::HWND(raw as *mut _),
+                    WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    5_000,
+                    None,
+                )
+            };
+            tx.blocking_send(7).expect("reader is waiting");
+            answered.0 != 0 || unsafe { windows::Win32::Foundation::GetLastError() }.is_ok()
+        });
+        let started = Instant::now();
+        assert_eq!(recv_pumping(&mut rx, Duration::from_secs(30)), Some(Some(7)));
+        assert!(started.elapsed() < Duration::from_secs(4), "the call was answered while waiting");
+        assert!(caller.join().unwrap());
+        // The sender is gone, and an empty channel times out.
+        assert_eq!(recv_pumping(&mut rx, Duration::from_secs(1)), Some(None));
+        let (_open, mut silent) = tokio::sync::mpsc::channel::<u8>(1);
+        assert_eq!(recv_pumping(&mut silent, Duration::from_millis(30)), None);
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
     }
 }
 
@@ -375,6 +508,7 @@ impl IDataObject_Impl for FileDataObject_Impl {
             rx: None,
         };
         let stream: IStream = LazyStream {
+            size,
             inner: Mutex::new(FetchStream::new(source, size)),
         }
         .into();
@@ -471,12 +605,12 @@ impl ChunkSource for PullSource {
         let Some(rx) = self.rx.as_mut() else {
             return SourceEvent::Failed("not-started");
         };
-        match tauri::async_runtime::block_on(tokio::time::timeout(wait, rx.recv())) {
-            Ok(Some(SlotMsg::Chunk(bytes))) => SourceEvent::Chunk(bytes),
-            Ok(Some(SlotMsg::End)) => SourceEvent::End,
-            Ok(Some(SlotMsg::Failed(code))) => SourceEvent::Failed(code),
-            Ok(None) => SourceEvent::Failed("stream-broken"),
-            Err(_) => SourceEvent::TimedOut,
+        match recv_pumping(rx, wait) {
+            Some(Some(SlotMsg::Chunk(bytes))) => SourceEvent::Chunk(bytes),
+            Some(Some(SlotMsg::End)) => SourceEvent::End,
+            Some(Some(SlotMsg::Failed(code))) => SourceEvent::Failed(code),
+            Some(None) => SourceEvent::Failed("stream-broken"),
+            None => SourceEvent::TimedOut,
         }
     }
 
@@ -488,7 +622,20 @@ impl ChunkSource for PullSource {
 
 #[implement(IStream)]
 struct LazyStream {
+    size: u64,
     inner: Mutex<FetchStream<PullSource>>,
+}
+
+impl LazyStream {
+    /// A read answers other calls while it waits, on this same thread, so a
+    /// second call into the same stream must be refused, never wait for it.
+    fn stream(&self) -> Option<MutexGuard<'_, FetchStream<PullSource>>> {
+        match self.inner.try_lock() {
+            Ok(stream) => Some(stream),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
 }
 
 impl ISequentialStream_Impl for LazyStream_Impl {
@@ -504,7 +651,9 @@ impl ISequentialStream_Impl for LazyStream_Impl {
         } else {
             unsafe { std::slice::from_raw_parts_mut(pv as *mut u8, cb as usize) }
         };
-        let mut stream = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut stream) = self.stream() else {
+            return STG_E_INUSE;
+        };
         match stream.read(out) {
             Ok(read) => {
                 if !pcbread.is_null() {
@@ -532,7 +681,7 @@ impl IStream_Impl for LazyStream_Impl {
         dworigin: STREAM_SEEK,
         plibnewposition: *mut u64,
     ) -> WinResult<()> {
-        let stream = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let stream = self.stream().ok_or(windows::core::Error::from(STG_E_INUSE))?;
         let (position, size) = (stream.position() as i64, stream.size() as i64);
         let base = match dworigin {
             STREAM_SEEK_SET => 0,
@@ -574,14 +723,13 @@ impl IStream_Impl for LazyStream_Impl {
     }
 
     fn Stat(&self, pstatstg: *mut STATSTG, _: &STATFLAG) -> WinResult<()> {
-        let size = self.inner.lock().unwrap_or_else(|e| e.into_inner()).size();
         if pstatstg.is_null() {
             return Err(E_POINTER.into());
         }
         unsafe {
             *pstatstg = STATSTG {
                 r#type: STGTY_STREAM.0 as u32,
-                cbSize: size,
+                cbSize: self.size,
                 ..Default::default()
             };
         }

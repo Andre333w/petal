@@ -16,7 +16,8 @@ petal-contracts.json` is the authoritative reader list.
 
 The fixture's `topics` key pins every LiveKit data-channel topic Petal uses:
 `petal.telepointer`, `petal.remote-control`,
-`petal.remote-control.clipboard-text`, `petal.viewer-demand`,
+`petal.remote-control.clipboard-text`, `petal.remote-control.file-transfer`,
+`petal.viewer-demand`,
 `petal.pipeline-stats`, `petal.latency-probe`, `petal.draw`, `petal.ai-chat`,
 plus the `plugin/` **prefix** (`topics.pluginPrefix`) reserved for the plugin
 bus (see "Plugin bus" under Data-Channel Wire Formats).
@@ -1138,7 +1139,7 @@ Native desktop clients add one plain-text clipboard extension without changing
 - A reliable `kind: "copy"` request remains on `petal.remote-control`. It carries
   the common target/controller/window fields, the active `grantToken`, and a
   32-lowercase-hex-character `operationId`. A capable controller may also
-  carry the existing `targetKind: "window"` and `shareInstanceId` envelope so
+  carry the existing `targetKind` and `shareInstanceId` envelope so
   a Windows host can bind the request to the exact live share; the pair is
   omitted for legacy Mac-host requests. Older clients and browser peers do not
   recognize this kind and ignore it.
@@ -1151,7 +1152,8 @@ Native desktop clients add one plain-text clipboard extension without changing
   file-promise, and other actual file clipboard formats are rejected before any
   companion path text is read; path-looking text copied as ordinary text is
   allowed. Text is never truncated.
-- A Copy succeeds only by delivering its targeted response stream. Paste is
+- A text Copy succeeds only by delivering its targeted response stream; a Copy
+  of files on a Windows host answers with a file `offer` instead (below). Paste is
   one-way and has no success or failure acknowledgement, result packet, retry,
   queue, restoration, or retained transaction. Existing remote-control grant,
   sender, target-owner, application-window, and room-generation checks remain
@@ -1160,6 +1162,149 @@ Native desktop clients add one plain-text clipboard extension without changing
   Paste means A→B. They do not infer or pair a B-local workflow. Generic
   `kind: "text"` remains for IME/composed input and existing harness behavior;
   it is not the native clipboard Paste route.
+
+#### Native file-drop extension (file transfer, stage 1)
+
+Windows desktop clients may drop local files onto a remote share (a macOS
+client cannot drop yet; a macOS host receives drops into `Downloads/Petal`).
+Everything rides targeted reliable LiveKit byte streams on
+`petal.remote-control.file-transfer`; the stream attribute `kind` selects the
+step and every other attribute set is exact:
+
+- `request` (controller → host, MIME `application/json`, 1–65,536 bytes,
+  attributes `kind`, `windowId`, `grantToken`): `{operationId, files: [{name,
+  size}]}` with a 32-lowercase-hex `operationId`, 1–100 files, ≤ 512 MiB per
+  file, ≤ 2 GiB per request, names that are a single plain path component
+  (at most 255 UTF-8 bytes; no `/ \ : * ? " < > |`, control or invisible
+  formatting characters, `.`/`..`, Windows reserved names, leading space or
+  trailing dot/space; case-insensitive duplicates refused). Names are never
+  rewritten: an invalid name refuses the whole request. An optional
+  `point: {x, y}` (feature 3; each finite and within 0..=1, else the request
+  is refused with `invalid-drop-point`) is where the files were dropped,
+  normalized to the remote video rectangle. A request without it (an older
+  peer) saves to `Downloads/Petal`.
+- The host checks the active remote-control grant, then asks its user ONCE
+  for the whole list (consent prompt kind `fileDrop`, 30 s, timeout denies).
+- `answer` (host → controller, MIME `application/json`, attribute `kind`
+  only): `{operationId, accepted, reason?}`; `reason` is a closed code
+  (`consent-denied`, `consent-timed-out`, `not-authorized`, `no-destination`,
+  `too-many-pending`, or a request-validation code).
+- `file` (controller → host, MIME `application/octet-stream`, attributes
+  `kind`, `operationId`, `index`, `grantToken`): one stream per accepted file,
+  `total_length` equal to the declared size and delivered exactly. Each index
+  is accepted once; the grant is re-checked per stream.
+- The host writes to `Downloads/Petal` by default, or (Windows, only when the
+  request has a `point`) to the folder under that point inside what is
+  shared: the Explorer folder of the window or its tab, a sub-folder under the
+  cursor (not when a file there may be shown under the same name because its
+  extension is hidden: then the open folder), or the Desktop; a window share never targets another window. The
+  host resolves this BEFORE asking and shows the real destination in its own
+  consent prompt (`destination` in the local `control-consent-requested`
+  event); if the folder is gone after approval the answer is `no-destination`.
+  The folder is never sent to the controller or logged (only its source:
+  `explorer`, `explorer-item`, `desktop`, `downloads`). Files go through a
+  temporary file and a no-overwrite placement (`name (2).ext` on collision). Names, paths and
+  contents are never logged or sent in status/telemetry; only counts and
+  closed reason codes are.
+
+Pull (feature 2, Windows hosts) is a lazy clipboard like RDP's. A native Copy
+request whose host clipboard ends up holding a plain file list (CF_HDROP) is no
+longer only refused, but it also moves nothing and asks nobody:
+
+1. `offer` (host → controller, MIME `application/json`, attributes `kind`,
+   `windowId`, `grantToken`; body as `request`: the Copy's `operationId`,
+   names and sizes). The host keeps the local paths (until 10 min pass without
+   a read, one offer per controller, a newer Copy replaces it) and no consent
+   prompt is shown.
+2. The controller accepts an offer only if it matches its own Copy from the
+   last 60 s (operation id, host, window, grant token) and its local clipboard
+   has not changed since that Copy. On Windows it publishes the manifest as a
+   delay-rendered file list on its system clipboard (file group descriptor +
+   one stream per file); other platforms ignore the offer and send `revoke`.
+3. `fetch` (controller → host, JSON, attributes `kind`, `windowId`,
+   `grantToken`; body `{operationId, index}`) is sent when a local paste
+   reads file `index`. At the FIRST fetch of an offer the host asks its user
+   once for the whole list (consent prompt kind `filePull`, 30 s, timeout
+   denies); on approval it sends that file as a `file` stream (same attributes
+   and exact-size rule as a drop; the controller accepts only a stream a
+   waiting read asked for, whose declared length equals the manifest size).
+   Later fetches of the same offer need no new question. The host sends one
+   file at most once at a time: a second fetch of it meanwhile is refused with
+   `busy`. A refusal is an
+   `answer` with `accepted: false`, a closed `reason` and, when it concerns
+   one file, its `index`.
+4. `revoke` (controller → host, JSON, same attributes; body `{operationId}`)
+   is sent when the controller's clipboard no longer holds the offer and no
+   paste of it is running (no read waiting and none in the last 30 s), and also
+   when the remote window is gone or nothing has read the offer for 10 min. The
+   host then stops its files in flight and takes down a still-open question.
+
+5. `cancel` (controller → host, same attributes as `fetch`, body
+   `{operationId, index}`) is sent when the paste lets go of a file before
+   its end, or its read failed or timed out; the host stops that file's
+   stream. An older host ignores the kind and sends the rest as before.
+
+Flow control (version 1). A receiver acknowledges what it consumed with
+`ack` (only a `kind` attribute; body `{operationId, index, received}`): the
+host after writing to disk, the controller after handing bytes to the paste,
+at least every 256 KiB and at the end. A sender that knows its receiver
+speaks it (the host's approval carries `"flow": 1`; a controller's `fetch`
+carries `"flow": 1`) never has more than 1 MiB of a file sent and not yet
+acknowledged, and gives up after 30 s without an acknowledgement. A controller
+whose paste is paused repeats its last `ack` every 10 s, for up to 10 min, and
+any `ack` restarts those 30 s. Without the
+field (an older peer) the sender keeps the old fixed pace. Unbounded sending
+was a real failure: the SFU drops a receiver whose data channel buffer
+overflows ("data channel buffer is full"), which ended the whole session.
+
+Limits and timers. 100 files, 512 MiB per file, 2 GiB per batch, control bodies
+64 KiB. A drop is refused with `too-many-pending` while 3 questions from that
+controller are open. Folder lookup 1.5 s, then `Downloads/Petal`. Question 30 s;
+a viewer with no `answer` after 45 s reports `consent-timed-out` (also with an
+older host). An approved drop with no progress for 15 min is forgotten. A file
+stream that stalls for 30 s fails. A paste waits 60 s for the first bytes and
+30 s between chunks. A denied or unanswered `filePull` stays denied for that
+offer: copy again.
+
+A Copy whose selection cannot be offered (a folder, more than 100 files, over
+the size limits, a refused name) is answered with `accepted: false`, the Copy's
+`operationId` and the reason, so the controller can say why its clipboard did
+not change. An older controller ignores that answer.
+
+After each dropped file the host sends `result` (host → viewer, JSON, only a
+`kind` attribute; body `{operationId, index, saved, reason?}` with a closed
+reason code such as `size-mismatch`, `write-failed`, `no-free-name` or
+`not-authorized`). The viewer shows the saved count and the real reason from
+these; an older viewer ignores the kind, and with an older host the viewer
+stays at "sent".
+
+On a shared screen (`targetKind: "display"`, a whole screen and not a Petal
+View) a Copy request serves files only, and only with the full envelope: the
+host first checks that its foreground window is on the shared monitor (or is
+the desktop), and copied text stays on the host, with no response.
+
+Pasting inside the controlled window stays a plain local copy on the host: when
+the controller's clipboard still holds the offer from that same share, its
+Ctrl+V travels as ordinary `key` packets instead of a `paste` stream. The file
+protocol is not involved. A paste on the controller lands wherever the user
+pasted it (the paste target writes it); Petal writes no file for a pull.
+Folders are not offered yet. The text clipboard contract is unchanged.
+
+Free file transfer (feature 4b, Windows hosts): the sharer can turn the
+`fileDrop` and `filePull` questions off for one live share, locally
+(`set_share_free_file_transfer`, `set_region_free_file_transfer` and
+`set_all_shares_free_file_transfer` change the one per-share flag; every change
+emits the local `share-free-file-transfer-changed` event `{windowId, enabled}`;
+off for every new share). The host then approves at once, through the
+same path as a click on Allow. The wire format and every other check are
+unchanged, and the controller is not told which way an answer was given.
+
+Browser peers do not implement this extension and ignore the topic.
+
+The local `remote-file-drop` window event (control overlay route) carries
+`{paths, x?, y?}`: the dropped local paths (they never leave this process)
+and the drop point normalized to the overlay. The machine-readable request
+vectors are `remoteFileDropRequest` in `contracts/petal-contracts.json`.
 
 The machine-readable contract entries are `remoteClipboardMessages`,
 `remoteClipboardStreams`, `topics.remoteClipboardText`, and the added
@@ -1178,6 +1323,11 @@ Transport policy is authoritative in the contract fixture:
 | discrete scroll, key, text | reliable | host | authenticated controller |
 | `copyRequest` | reliable | host | authenticated controller |
 | `clipboardTextStream` | reliable | one targeted native participant | active remote-control grant |
+| `fileDropRequest`, `fileDropStream` | reliable | host | active remote-control grant |
+| `fileDropAnswer`, `fileDropResult` | reliable | controller | authenticated host |
+| `filePullOffer`, `filePullStream` | reliable | controller | authenticated host |
+| `filePullFetch`, `filePullRevoke`, `filePullCancel` | reliable | host | active remote-control grant |
+| `fileTransferAck` (to the sender of a file) | reliable | host or controller | authenticated receiver of that file |
 | `inputBundle` (redundant input, below) | lossy | host | authenticated controller |
 
 The exact machine-readable matrix is

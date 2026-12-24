@@ -406,6 +406,10 @@ struct ActiveShare {
     /// Whether remote peers may control this specific share. The remote-control
     /// receiver re-reads this host-side value for every request and input.
     allow_remote_control: AtomicBool,
+    /// Free file transfer: while on, a controller's file drop or paste for
+    /// this share is not confirmed by the sharer. Off for every new share and
+    /// gone with it; only the sharer's own share menu changes it.
+    free_file_transfer: AtomicBool,
     /// On-screen frame (physical px on Windows) of the shared window, seeded
     /// at share start and kept fresh by the telepointer sender loop (~9Hz,
     /// `GetWindowRect` per share). Feeds `shared_windows_snapshot` for cursor
@@ -767,6 +771,39 @@ impl SessionState {
         Some(share.allow_remote_control.swap(allowed, Ordering::Relaxed))
     }
 
+    /// Whether the sharer turned free file transfer on for this live share.
+    /// Unknown shares answer false, so the sharer is asked.
+    pub(crate) fn share_free_file_transfer(&self, window_id: u32) -> bool {
+        self.joined
+            .lock_unpoisoned()
+            .as_ref()
+            .and_then(|session| {
+                session
+                    .media
+                    .shares
+                    .iter()
+                    .find(|share| share.token == window_id)
+            })
+            .is_some_and(|share| share.free_file_transfer.load(Ordering::Relaxed))
+    }
+
+    /// Set free file transfer for one live share, returning the previous value
+    /// when the share exists.
+    pub(crate) fn set_share_free_file_transfer(
+        &self,
+        window_id: u32,
+        enabled: bool,
+    ) -> Option<bool> {
+        let joined = self.joined.lock_unpoisoned();
+        let share = joined
+            .as_ref()?
+            .media
+            .shares
+            .iter()
+            .find(|share| share.token == window_id)?;
+        Some(share.free_file_transfer.swap(enabled, Ordering::Relaxed))
+    }
+
     /// The live room connection used to publish per-share metadata.
     pub(crate) fn room_connection(&self) -> Option<Arc<RoomConnection>> {
         self.joined
@@ -836,6 +873,21 @@ impl SessionState {
             crate::remote_control_core::RemoteControlTargetKind::Window,
             share_instance_id,
         ))
+    }
+
+    /// Whether this live share is a whole screen (not a Petal View region).
+    pub(crate) fn active_share_is_full_display(&self, window_id: u32) -> bool {
+        self.joined
+            .lock_unpoisoned()
+            .as_ref()
+            .and_then(|session| {
+                session
+                    .media
+                    .shares
+                    .iter()
+                    .find(|share| share.token == window_id)
+            })
+            .is_some_and(|share| share.kind == SharedSourceKind::Display)
     }
 
     pub(crate) fn shared_window_screen_status(&self, window_id: u32) -> SharedWindowScreenStatus {
@@ -2181,6 +2233,7 @@ pub(crate) async fn start_share_token(
         share_instance_id,
         control_mode,
         allow_remote_control: AtomicBool::new(state.remote_control_policy().allows_requests()),
+        free_file_transfer: AtomicBool::new(false),
         selector_capture_exclusion,
         frame: Mutex::new(
             crate::windows_capture_target::resolve(token)
@@ -3334,7 +3387,27 @@ pub async fn set_share_control_mode(
 ) -> Result<(), ShareError> {
     let requested_mode =
         crate::remote_control_core::RemoteControlMode::from_wire_option(control_mode.as_deref());
+    // Raising the mode is the sharer's decision. A controller's click on the
+    // share menu is a real click, so right after one the mode stays as it is.
+    // Refused before the change itself: that would also drop an open question.
+    #[cfg(target_os = "windows")]
+    if requested_mode == crate::remote_control_core::RemoteControlMode::FullControl
+        && crate::windows_remote_control::petal_was_just_used_remotely()
+    {
+        log::info!("windows session: control mode for window={window_id} not raised: remote input");
+        return Err(ShareError::Unknown("remote-input".to_string()));
+    }
     set_share_control_mode_for_window(&app, state.inner(), window_id, requested_mode).await
+}
+
+/// The live control mode of one share, for the sharer's share menu. A share
+/// that is gone answers cursor-preserving, a Petal View region full control.
+#[tauri::command]
+pub fn share_control_mode(
+    state: tauri::State<'_, SessionState>,
+    window_id: u32,
+) -> crate::remote_control_core::RemoteControlMode {
+    state.control_mode_for(window_id)
 }
 
 /// The on-screen region WGC actually captures for a shared window: the
@@ -4649,6 +4722,14 @@ mod tests {
         let state = SessionState::default();
         assert!(!state.share_allows_remote_control(4242));
         assert_eq!(state.set_share_allows_remote_control(4242, true), None);
+    }
+
+    #[test]
+    fn free_file_transfer_needs_a_live_share() {
+        let state = SessionState::default();
+        assert!(!state.share_free_file_transfer(4242));
+        assert_eq!(state.set_share_free_file_transfer(4242, true), None);
+        assert!(!state.share_free_file_transfer(4242), "nothing is remembered");
     }
 
     #[test]

@@ -133,6 +133,15 @@ enabled*.
   that warning briefly without deleting the grant or disabling forwarding.
   Sharer disable/revoke, controller release/disconnect, share teardown or
   replacement, and room teardown still end the session and release held input.
+- **Only the sharer answers the consent panel (Windows).** Remote presses are
+  real global input, and Petal's own windows float above what is shared, so a
+  controller could otherwise press Allow on its own question. Right before
+  every real press Petal checks which window is on top at that point, and
+  before keys on a screen share which window is in front; if it is the
+  `control-consent` panel, the press or key is refused as `occluded`.
+  Releases still go through, so nothing stays held. Petal's other windows can
+  be operated remotely where they are visible, but for 2 s after such input
+  the share menu does not raise the control mode to full control.
 - **No automatic mode escalation.** Window-share wheel performs a single
   cursor-preserving `SendMessageTimeoutW` route with no fallback when it fails;
   other window routes keep their foreground/point/target gates. A request for
@@ -196,6 +205,73 @@ enabled*.
   application's reachable in-window context menu, toolbar, or dropdown for
   both operations; mixing its Copy with Petal keyboard Paste overwrites B from
   A. Browser peers do not implement the native clipboard extension.
+- **Native file drop is a consented, one-way A→B extension.** Files dropped
+  on a controlled remote window reach the sharer only when (1) the controller
+  holds the active grant and token for that shared window, checked again at
+  approval and while every file streams (at least every 200 ms, so revoking
+  control stops a file in flight and nothing is saved), (2) the sharer approves the whole listed
+  batch once in the consent panel (a 30 s timeout denies; nothing is
+  pre-trusted), and (3) every name passes the remote-name policy
+  (`remote_file_transfer.rs`: single plain component, no separators, `..`,
+  `:`/ADS, control characters, reserved device names; never rewritten) and
+  every stream delivers exactly its declared size within the count/size caps.
+  Each open question is keyed by a consent id the host picks; a controller's
+  own batch id only names its batch, so it cannot steer one prompt's answer
+  onto another question (a drop and a pull that reuse an id stay separate).
+  The host writes through a temporary file and a no-overwrite link, so a drop
+  can never replace an existing file. By default that is `Downloads/Petal`;
+  on Windows the controller's drop point may instead pick the Explorer folder
+  (or Desktop) under it, but only inside what is shared (a window share never
+  reaches another window), resolved by the host before asking and shown in the
+  consent prompt; if it disappears before Allow the drop is refused, never
+  redirected. The folder itself is never sent back or logged, and it never opens or runs what it received. Revoking the
+  grant or leaving the room forgets pending and accepted batches. Names, paths
+  and contents are not logged or sent in status/telemetry (counts and closed
+  reason codes only); the LiveKit SFU can still read the transport.
+- **Native file pull is a lazy clipboard (like RDP's), consented at the
+  paste.** A controller's native Copy that leaves a plain file list on a
+  Windows host clipboard moves no bytes and asks nobody: the host keeps the
+  local paths (10 min TTL, one offer per controller, forgotten on revoke, on
+  the end of the grant, on leaving the room and on a newer Copy) and tells the
+  controller only a manifest. Names and sizes therefore reach the controller
+  BEFORE the sharer is asked; the controller already sees and steers that
+  window, but this is the one place a name leaves the host without a prompt
+  (paths and contents never do). The controller accepts a manifest only if it
+  matches its own Copy from the last 60 s and its local clipboard is
+  unchanged since, and publishes it on its system clipboard; a local paste
+  asks the host for each file, and the host asks its sharer once per offer, at
+  the first such request ("<name> pasted N files from you"). A paste inside
+  the controlled window is a plain local copy on the host and shows no prompt
+  (it could not be told apart from a deliberate pull, which is why consent
+  sits at the paste on the controller, not at the Copy). The grant is
+  re-checked at every request and while a file streams (revoking control
+  stops a pulled file in flight); folders are not offered.
+- **Files, but not text, can be copied from a shared screen.** A Copy on a
+  whole-screen share (Windows hosts; not a Petal View) must carry that share's
+  exact envelope. The keystroke goes to whatever the sharer has in front, so the
+  host first requires that window to be on the shared monitor (the desktop
+  itself counts on every monitor); otherwise no key is sent. Only a file list
+  becomes an offer, with the same question at the paste. Text copied this way
+  stays on the host.
+- **Free file transfer is the sharer's per-share opt-out of those two
+  questions.** On a Windows host the sharer has a "Free file transfer" switch
+  at the top right of the meeting window and of a Petal View, and in the share
+  options menus. It is off for every new share, held in the native share
+  record (so it ends with the share and is never saved), and only the
+  sharer's own controls can change it: nothing on the wire sets, requests or
+  reveals it, and it cannot be turned on within 2 s of a controller's input
+  (press or release) on one of Petal's own windows (it can always be turned off). All of them read and write that one record; the meeting window's
+  switch covers every share that is live at that moment, and turns all of them
+  off if any is on. While it is on, the switch is amber and labelled, and the
+  collapsed meeting pill and the share's hover tab carry an amber marker. While it is on, a drop and the first fetch of a pull are
+  answered as if the sharer had clicked Allow, through the same code path, so
+  the grant, the name and size rules, the destination and the no-overwrite
+  placement are checked exactly as before. What it gives up is the human
+  check: whoever holds the grant on that share can add files to, and take
+  files from, the places the share reaches without the sharer being asked.
+  Turning it off affects the next request; a batch already approved finishes,
+  and a copied-files offer it let through without asking asks the sharer again
+  at its next paste (a consent the sharer gave by clicking Allow stays).
 
 ## What is NOT enforced (known gaps)
 

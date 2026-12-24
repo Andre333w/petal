@@ -27,6 +27,20 @@ test('native control overlay routes Copy and Paste through native commands', () 
   assert.doesNotMatch(route, /function pasteControllerClipboard/);
 });
 
+test('pasting files copied from the same share is an ordinary Ctrl+V on the host', () => {
+  const paste = remoteControl.slice(remoteControl.indexOf('pub async fn remote_clipboard_paste'));
+  const body = paste.slice(0, paste.indexOf('\n}\n'));
+  assert.match(body, /ClipboardError::FileTransfer\)\)\s*&& file_pull::offer_came_from\(&target_user_id, window_id\)/);
+  assert.match(body, /return Ok\(false\);/);
+  assert.match(route, /if \(handled === false && active\) sendHostPasteChord\(\);/);
+  const chord = route.slice(route.indexOf('function sendHostPasteChord'));
+  assert.match(
+    chord,
+    /'ControlLeft', 'down'[\s\S]*'KeyV', 'down'[\s\S]*'KeyV', 'up'[\s\S]*'ControlLeft', 'up'/,
+    'Control is released last, so it cannot stay held on the host'
+  );
+});
+
 test('generic text input remains separate from native clipboard Paste', () => {
   assert.match(route, /function sendComposedText/);
   assert.match(route, /kind: 'text'/);

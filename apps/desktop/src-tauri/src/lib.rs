@@ -186,9 +186,15 @@ mod updater;
 // Tiny quit command (issue #20) -- best-effort leave_room + app.exit(0).
 mod quit;
 mod remote_clipboard;
+mod remote_file_transfer;
+mod remote_file_lazy;
+#[cfg(target_os = "windows")]
+mod windows_file_clipboard;
 mod remote_control;
 mod remote_control_core;
 mod remote_control_redundant;
+#[cfg(target_os = "windows")]
+mod windows_drop_target;
 #[cfg(target_os = "windows")]
 mod windows_remote_control;
 #[cfg(target_os = "windows")]
@@ -1293,6 +1299,13 @@ pub fn run() {
             remote_control::remote_clipboard_copy,
             #[cfg(target_os = "macos")]
             remote_control::remote_clipboard_paste,
+            remote_control::file_drop::remote_file_drop_send,
+            remote_control::file_drop::remote_control_answer_file_drop,
+            remote_control::file_drop::share_free_file_transfer,
+            remote_control::file_drop::set_share_free_file_transfer,
+            remote_control::file_drop::free_file_transfer_summary,
+            remote_control::file_drop::set_all_shares_free_file_transfer,
+            region_window::set_region_free_file_transfer,
             #[cfg(target_os = "macos")]
             remote_control::remote_control_request_escalation,
             #[cfg(target_os = "macos")]
@@ -1882,6 +1895,13 @@ pub fn run() {
             remote_control::remote_control_set_active,
             remote_control::remote_clipboard_copy,
             remote_control::remote_clipboard_paste,
+            remote_control::file_drop::remote_file_drop_send,
+            remote_control::file_drop::remote_control_answer_file_drop,
+            remote_control::file_drop::share_free_file_transfer,
+            remote_control::file_drop::set_share_free_file_transfer,
+            remote_control::file_drop::free_file_transfer_summary,
+            remote_control::file_drop::set_all_shares_free_file_transfer,
+            region_window::set_region_free_file_transfer,
             remote_control::remote_control_request_escalation,
             remote_control::remote_control_request_timed_out,
             remote_control::remote_control_revoke,
@@ -1889,6 +1909,7 @@ pub fn run() {
             remote_control::remote_control_answer_escalation,
             session::share_window,
             session::set_share_control_mode,
+            session::share_control_mode,
             session::shared_window_ids,
             // Windows hover tab: same wire contract as the macOS hover-tab
             // commands.

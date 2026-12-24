@@ -121,11 +121,14 @@ export type HoverTabMenuEntry =
   | { kind: 'annotation'; id: string; text: string; enabled: boolean; checked: boolean }
   | { kind: 'ai-chat'; id: string; text: string; enabled: boolean; checked: boolean }
   | { kind: 'remote-control-allowed'; id: string; text: string; enabled: boolean; checked: boolean }
+  | { kind: 'free-file-transfer'; id: string; text: string; enabled: boolean; checked: boolean }
   | { kind: 'share-audio'; id: string; text: string; enabled: boolean; checked: boolean }
   | { kind: 'live-stream'; id: string; text: string; action: LiveMenuAction };
 
 export const REMOTE_CONTROL_ALLOWED_MENU_ITEM_ID = 'share-remote-control-allowed';
 export const REMOTE_CONTROL_ALLOWED_MENU_ITEM_LABEL = 'Allow remote control';
+export const FREE_FILE_TRANSFER_MENU_ITEM_ID = 'share-free-file-transfer';
+export const FREE_FILE_TRANSFER_MENU_ITEM_LABEL = 'Free file transfer';
 export const SHARE_AUDIO_MENU_ITEM_ID = 'share-audio';
 // Two short, scope-explicit labels. The share-options popup is a NATIVE Tauri
 // `Menu`/`CheckMenuItem` (see `shareOptionsPopup.ts`), so no DOM test can
@@ -174,7 +177,9 @@ export function buildHoverTabMenuEntries(
   shareAudioAvailable = false,
   windowsCapture?: WindowsCaptureMenuState,
   liveAction: LiveMenuAction | null = null,
-  liveSlateRemainingS: number | null = null
+  liveSlateRemainingS: number | null = null,
+  /** Free file transfer of this share; null where the host has no such mode. */
+  freeFileTransfer: boolean | null = null
 ): HoverTabMenuEntry[] {
   // Only Windows passes `windowsCapture`; without it the menu is unchanged.
   // Every frame rate is listed, and one the geometry cannot carry is shown
@@ -273,6 +278,19 @@ export function buildHoverTabMenuEntries(
       enabled: shared,
       checked: remoteControlAllowed
     },
+    // Files move both ways without asking the sharer while this is on. It only
+    // matters to someone who controls the share, so it sits under that lock.
+    ...(freeFileTransfer === null
+      ? []
+      : [
+          {
+            kind: 'free-file-transfer',
+            id: FREE_FILE_TRANSFER_MENU_ITEM_ID,
+            text: FREE_FILE_TRANSFER_MENU_ITEM_LABEL,
+            enabled: shared,
+            checked: shared && freeFileTransfer
+          } satisfies HoverTabMenuEntry
+        ]),
     { kind: 'separator' },
     { kind: 'debug', id: DEBUG_MENU_ITEM_ID, text: DEBUG_MENU_ITEM_LABEL },
     // Beside Debug: showing the captured cursor is mostly a diagnostic, since

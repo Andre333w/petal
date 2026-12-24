@@ -69,7 +69,8 @@ export function buildShareOptionsMenuEntries(
   shareAudioAvailable = false,
   windowsCapture?: WindowsCaptureMenuState,
   liveAction: LiveMenuAction | null = null,
-  liveSlateRemainingS: number | null = null
+  liveSlateRemainingS: number | null = null,
+  freeFileTransfer: boolean | null = null
 ): HoverTabMenuEntry[] {
   return buildHoverTabMenuEntries(
     currentPriority,
@@ -87,6 +88,7 @@ export function buildShareOptionsMenuEntries(
     shareAudioAvailable,
     windowsCapture,
     liveAction,
-    liveSlateRemainingS
+    liveSlateRemainingS,
+    freeFileTransfer
   );
 }

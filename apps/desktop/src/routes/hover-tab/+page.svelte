@@ -9,7 +9,7 @@
   import { emit, listen } from '@tauri-apps/api/event';
   import { LogicalPosition } from '@tauri-apps/api/dpi';
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import Pill from '@petal/shared/ui/components/Pill.svelte';
   import type { IdentityColor } from '#lib/components/Avatar.svelte';
   import { identityColorCss, identityInkCss } from '#lib/data/identityColor.js';
@@ -28,7 +28,9 @@
     RemoteControlStatus,
     ShareAudioState,
     ShareCaptureOptions,
+    ShareControlMode,
     ShareControlModeChanged,
+    ShareFreeFileTransferChanged,
     SharePriority,
     WindowFrame
   } from '#lib/ipc.js';
@@ -78,7 +80,7 @@
   // Sharer-side live control-mode for the hovered shared window. Ordinary
   // HWND shares default to cursor-preserving; display-like shares are forced
   // to full control by the backend and UI.
-  let shareControlMode = $state<'cursorPreserving' | 'fullControl'>('cursorPreserving');
+  let shareControlMode = $state<ShareControlMode>('cursorPreserving');
   let menuPending = $state(false);
   let drawActive = $state(false);
   let perimeterPosition = $state(3 / 8);
@@ -106,6 +108,49 @@
   // keeps its old id, which is never shared again.
   let liveWindowId = $state<number | null>(null);
   const isLive = $derived(isShared && liveWindowId === currentWindowId);
+  // Shares whose files move without asking us. Native truth: seeded when the
+  // tab targets a shared window, then kept by the change event.
+  let freeTransferWindows = $state(new Set<number>());
+  const isFreeTransfer = $derived(
+    isShared && currentWindowId !== null && freeTransferWindows.has(currentWindowId)
+  );
+  $effect(() => {
+    const windowId = currentWindowId;
+    if (!isWindows() || windowId === null || !isShared) return;
+    void invoke<boolean>(COMMANDS.shareFreeFileTransfer, { windowId })
+      .then((enabled) => noteFreeTransfer(windowId, enabled))
+      .catch(() => {});
+  });
+
+  // The control mode and the remote-control lock are per share, but this page
+  // keeps one value of each, for the hovered window. Read them back whenever
+  // the tab targets a shared window and before the menu opens; otherwise the
+  // menu shows the choice made for another window. `isShared` is optimistic
+  // while a share starts, so wait for the native share to exist.
+  $effect(() => {
+    if (pending) return;
+    if (currentWindowId !== null && isShared) void refreshShareControl(currentWindowId);
+    else shareRemoteControlAllowed = true;
+  });
+
+  async function refreshShareControl(windowId: number) {
+    const [allowed, mode] = await Promise.all([
+      invoke<boolean>(COMMANDS.shareRemoteControlAllowed, { windowId }).catch(() => null),
+      isWindows()
+        ? invoke<ShareControlMode>(COMMANDS.shareControlMode, { windowId }).catch(() => null)
+        : null
+    ]);
+    if (currentWindowId !== windowId) return;
+    if (allowed !== null) shareRemoteControlAllowed = allowed;
+    if (mode !== null) shareControlMode = mode;
+  }
+
+  function noteFreeTransfer(windowId: number, enabled: boolean) {
+    const next = new Set(untrack(() => freeTransferWindows));
+    if (enabled) next.add(windowId);
+    else next.delete(windowId);
+    freeTransferWindows = next;
+  }
   const isBeingControlled = $derived(
     currentWindowId !== null && controlledWindows.has(currentWindowId)
   );
@@ -132,11 +177,14 @@
   );
   const isDragging = $derived(dragGesture?.phase === 'dragging');
   const dragAxis = $derived(side === 'top' || side === 'bottom' ? 'horizontally' : 'vertically');
+  const freeTransferNote = $derived(
+    isFreeTransfer ? '. Free file transfer is on: files move without asking you' : ''
+  );
   const shareActionAriaLabel = $derived(
-    `${shareActionLabel}. Drag ${dragAxis} to move; right-click for options${shareActionContext ? `. ${shareActionContext}` : ''}`
+    `${shareActionLabel}. Drag ${dragAxis} to move; right-click for options${shareActionContext ? `. ${shareActionContext}` : ''}${freeTransferNote}`
   );
   const shareActionTooltip = $derived(
-    `${shareActionLabel} — drag ${dragAxis} to move; right-click for options`
+    `${shareActionLabel} — drag ${dragAxis} to move; right-click for options${freeTransferNote}`
   );
   // Native AppKit tooltips are more reliable than WKWebView's HTML `title`
   // tracking in the non-key panel. Keep the title as a fallback and mirror its
@@ -580,6 +628,10 @@
       liveWindowId = null;
     });
 
+    const unFreeTransfer = listen<ShareFreeFileTransferChanged>(
+      EVENTS.shareFreeFileTransferChanged,
+      (event) => noteFreeTransfer(event.payload.windowId, event.payload.enabled)
+    );
     const unShareState = listen<{ windowId: number; shared: boolean }>(EVENTS.shareStateChanged, (event) => {
       sharedWindows = windowShareSet(sharedWindows, event.payload.windowId, event.payload.shared);
       if (!event.payload.shared && currentWindowId === event.payload.windowId) {
@@ -588,6 +640,7 @@
         shareControlMode = displayLike ? 'fullControl' : 'cursorPreserving';
       }
       if (!event.payload.shared) {
+        noteFreeTransfer(event.payload.windowId, false);
         controlledWindows = new Map(
           [...controlledWindows].filter(([id]) => id !== event.payload.windowId)
         );
@@ -643,6 +696,7 @@
       unStreamSession.then((u) => u()).catch(() => {});
       unStreamEnded.then((u) => u()).catch(() => {});
       unShareState.then((u) => u()).catch(() => {});
+      unFreeTransfer.then((u) => u()).catch(() => {});
       unShareAudio.then((u) => u()).catch(() => {});
       unShareControlMode.then((u) => u()).catch(() => {});
       unRemoteStatus.then((u) => u()).catch(() => {});
@@ -745,14 +799,26 @@
     }
   }
 
+  // Free file transfer lives in the native share record; the menu re-reads it
+  // on every open, so nothing is cached here that could misstate a permission.
+  async function setShareFreeFileTransfer(windowId: number, enabled: boolean) {
+    try {
+      await invoke<boolean>(COMMANDS.setShareFreeFileTransfer, { windowId, enabled });
+    } catch (error) {
+      console.error(`set_share_free_file_transfer(${windowId}) failed`, error);
+    }
+  }
+
   async function onSetShareMode(mode: 'cursorPreserving' | 'fullControl') {
     const windowId = currentWindowId;
     if (windowId === null || !sharedWindows.has(windowId)) return;
     const effectiveMode = displayLike ? 'fullControl' : mode;
+    const previousMode = shareControlMode;
     shareControlMode = effectiveMode;
     try {
       await invoke(COMMANDS.setShareControlMode, { windowId, controlMode: effectiveMode });
     } catch (e) {
+      if (currentWindowId === windowId) shareControlMode = previousMode;
       console.error(`set_share_control_mode(${windowId}) failed`, e);
     }
   }
@@ -921,7 +987,9 @@
     let windowsCapture: ShareCaptureOptions | undefined;
     let liveAction: LiveMenuAction | null = null;
     let liveSlateRemainingS: number | null = null;
+    let freeFileTransfer: boolean | null = null;
     if (menuWindowId !== null) {
+      if (isShared && !pending) await refreshShareControl(menuWindowId);
       liveAction = await invoke<LiveMenuAction | null>(COMMANDS.streamMenuAction, {
         windowId: menuWindowId
       }).catch(() => null);
@@ -944,6 +1012,9 @@
         windowsCapture = await invoke<ShareCaptureOptions>(COMMANDS.shareCaptureOptions, {
           windowId: menuWindowId
         });
+        freeFileTransfer = await invoke<boolean>(COMMANDS.shareFreeFileTransfer, {
+          windowId: menuWindowId
+        }).catch(() => false);
       }
     }
     await invoke(COMMANDS.setHoverTabMenuOpen, { open: true }).catch(() => {});
@@ -967,7 +1038,8 @@
         shareAudio.available,
         windowsCapture,
         liveAction,
-        liveSlateRemainingS
+        liveSlateRemainingS,
+        freeFileTransfer
       );
       const placement = keyboardInvocation && actionButton
         ? (() => {
@@ -986,6 +1058,9 @@
         onDebug: () => void openDebugCockpit(),
         onPosition: (value) => void selectPosition(value as HoverTabPosition),
         onRemoteControlAllowed: (allowed) => void onSetShareRemoteControlAllowed(allowed),
+        onFreeFileTransfer: (enabled) => {
+          if (menuWindowId !== null) void setShareFreeFileTransfer(menuWindowId, enabled);
+        },
         onShareAudio: (enabled) => {
           if (menuWindowId !== null) void setShareAudioForTarget(menuWindowId, enabled);
         },
@@ -1084,6 +1159,13 @@
           {/if}
         </svg>
         {#if isShared}<span class="hover-tab-live-dot" class:is-live={isLive} aria-hidden="true"></span>{/if}
+        {#if isFreeTransfer}
+          <span class="hover-tab-free-transfer" aria-hidden="true">
+            <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 20V5M3 9l4-4 4 4M17 4v15M13 15l4 4 4-4"></path>
+            </svg>
+          </span>
+        {/if}
       </button>
     </div>
   </Pill>
@@ -1392,6 +1474,23 @@
     border-radius: 50%;
     background: currentColor;
     box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 18%, transparent);
+  }
+
+  /* Files move without asking: amber at the top-left corner, which the share
+     dot never uses on any side. */
+  .hover-tab-free-transfer {
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 14px;
+    height: 14px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: var(--warning, #e8b84b);
+    color: var(--warning-bg, #3a2f10);
+    outline: 1.5px solid var(--warning-bg, #3a2f10);
+    pointer-events: none;
   }
 
   /* Live streaming: red, ringed so it reads on every identity colour, and

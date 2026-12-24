@@ -99,6 +99,7 @@ The strongest phase, hardened further by the 2026-08-14 session (#804 #806
 | RC-06 | Control lands at a scaled share tier | 🟡 | suite case + `RC-P1080` |
 | RC-07 | A web peer controls **my** window while I keep working — focus never stolen | 🤖 | suite case 27 |
 | RC-08 | Native controls a web/native peer (reverse + nat↔nat directions) | 🟡 | cockpit `RC-N2N` (nat↔nat, host-effect oracles) + `RC-N2W` (nat→web, delivery only — a browser cannot inject OS input). #819. Opt-in tier: RC-N2N needs the test-peer's Accessibility grant, so it never joins a headless sweep |
+| RC-09 | Files go both ways (drop, lazy paste, consent, free transfer) | 👤 | `docs/FILE-TRANSFER-TRIAL.md`, two Windows computers |
 
 ## Phase 7 · POINT & DRAW
 

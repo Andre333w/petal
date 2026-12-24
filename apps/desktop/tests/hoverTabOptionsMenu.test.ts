@@ -9,6 +9,7 @@ import {
   CURSOR_IN_VIDEO_MENU_ITEM_LABEL,
   DEBUG_MENU_ITEM_ID,
   DEBUG_MENU_ITEM_LABEL,
+  FREE_FILE_TRANSFER_MENU_ITEM_LABEL,
   HOVER_TAB_POSITION_CHOICES,
   HOVER_TAB_POSITION_SECTION_LABEL,
   QUALITY_PRIORITY_CHOICES,
@@ -75,6 +76,61 @@ test('the per-share remote-control lock is offered on every platform, and only w
   );
   const deniedToggle = denied.find((entry) => entry.kind === 'remote-control-allowed');
   assert.equal(deniedToggle?.checked, false);
+});
+
+test('free file transfer sits under the control lock, off by default and only for a live share', () => {
+  const build = (shared: boolean, free: boolean | null) =>
+    buildShareOptionsMenuEntries(
+      'automatic', shared, false, 'cursorPreserving', true, false, false, false,
+      false, true, 'right', false, false, undefined, null, null, free
+    );
+  const item = (entries: ShareOptionsMenuEntry[]) =>
+    entries.find((entry) => entry.kind === 'free-file-transfer');
+
+  // A host without the mode (null, also the default) does not offer it.
+  assert.equal(item(build(true, null)), undefined);
+  assert.equal(item(buildHoverTabMenuEntries('automatic', true)), undefined);
+
+  const off = build(true, false);
+  assert.deepEqual(item(off), {
+    kind: 'free-file-transfer',
+    id: 'share-free-file-transfer',
+    text: FREE_FILE_TRANSFER_MENU_ITEM_LABEL,
+    enabled: true,
+    checked: false
+  });
+  const lock = off.findIndex((entry) => entry.kind === 'remote-control-allowed');
+  assert.equal(off[lock + 1].kind, 'free-file-transfer');
+
+  // Never shown as on for something that is not shared.
+  const unshared = item(build(false, true));
+  assert.ok(unshared && 'checked' in unshared);
+  assert.equal(unshared.enabled, false);
+  assert.equal(unshared.checked, false);
+
+  // The click asks for the opposite of what the native side reported.
+  const asked: boolean[] = [];
+  const actions = { onFreeFileTransfer: (enabled: boolean) => asked.push(enabled) } as never;
+  dispatchShareOptionsMenuEntry(item(off)!, actions)?.();
+  dispatchShareOptionsMenuEntry(item(build(true, true))!, actions)?.();
+  assert.deepEqual(asked, [true, false]);
+  assert.equal(dispatchShareOptionsMenuEntry(unshared, actions), undefined);
+});
+
+test('the hover tab reads free file transfer from the native share on every menu open', () => {
+  assert.match(hoverTabSource, /freeFileTransfer = await invoke<boolean>\(COMMANDS\.shareFreeFileTransfer, \{/);
+  assert.match(hoverTabSource, /COMMANDS\.setShareFreeFileTransfer, \{ windowId, enabled \}/);
+});
+
+test('the hover tab reads the control mode and the control lock from the native share', () => {
+  assert.match(hoverTabSource, /invoke<ShareControlMode>\(COMMANDS\.shareControlMode, \{ windowId \}\)/);
+  assert.match(hoverTabSource, /invoke<boolean>\(COMMANDS\.shareRemoteControlAllowed, \{ windowId \}\)/);
+  // On every new shared target once its share exists, and again right before
+  // the menu is built. An unshared window never shows another one's lock.
+  assert.match(hoverTabSource, /if \(pending\) return;\s+if \(currentWindowId !== null && isShared\)/);
+  assert.match(hoverTabSource, /else shareRemoteControlAllowed = true;/);
+  assert.match(hoverTabSource, /currentWindowId !== null && isShared\) void refreshShareControl\(currentWindowId\)/);
+  assert.match(hoverTabSource, /if \(isShared && !pending\) await refreshShareControl\(menuWindowId\)/);
 });
 
 test('share audio is default-off, checked only from native state, and explicit about scope', () => {
@@ -471,7 +527,7 @@ test('only Windows fetches capture choices for the hover tab menu', () => {
     hoverTabSource,
     /if \(isWindows\(\)\) \{\s*windowsCapture = await invoke<ShareCaptureOptions>\(COMMANDS\.shareCaptureOptions,/
   );
-  assert.match(hoverTabSource, /shareAudio\.available,\s*windowsCapture,\s*liveAction,\s*liveSlateRemainingS\s*\)/);
+  assert.match(hoverTabSource, /shareAudio\.available,\s*windowsCapture,\s*liveAction,\s*liveSlateRemainingS,\s*freeFileTransfer\s*\)/);
   assert.match(hoverTabSource, /COMMANDS\.setShareFps/);
   assert.match(hoverTabSource, /COMMANDS\.setShareCursorInVideo/);
   assert.match(popupSource, /case 'fps':\s*case 'cursor-in-video':\s*return CheckMenuItem\.new/);

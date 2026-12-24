@@ -264,6 +264,12 @@ Join, share, camera on/off, spotlight, leave, rejoin. Watch for: black flashes
 (never acceptable — a frozen frame is fine), truncated UI text (a hard rule),
 and a Dock icon that matches its neighbours in size.
 
+### H9. File transfer between two Windows computers
+
+Follow `docs/FILE-TRANSFER-TRIAL.md`: 14 short cases with a sharer and a
+controller. No automated test covers a real mouse drag, Explorer's own Copy and
+Paste, or a real network.
+
 ---
 
 ## Before publishing an auto-update
@@ -274,7 +280,7 @@ Every one of these, in order. Do not skip on a green gate alone.
 - [ ] **Cockpit Quick tier 6/6** at the expected frame rates.
 - [ ] **Native pixel gate** run on a real display, transcript read.
 - [ ] **Cross-volume updater test** run with a real second volume.
-- [ ] **H1–H7 human checks** done, each result written down — including the
+- [ ] **H1–H9 human checks** done, each result written down — including the
       `[libwebrtc]` rate number.
 - [ ] **Version bumped past any version whose recorded evidence predates the
       work.** 0.9.0's recorded evidence ("cockpit 6/6 green") predates ~130

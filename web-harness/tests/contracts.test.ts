@@ -125,6 +125,7 @@ const contractFixture = JSON.parse(
     telepointer: string;
     remoteControl: string;
     remoteClipboardText: string;
+    remoteFileTransfer: string;
     viewerDemand: string;
     pipelineStats: string;
     latencyProbe: string;
@@ -194,6 +195,16 @@ const contractFixture = JSON.parse(
     destination: string;
     successSignals: Record<string, string>;
     textRules: string[];
+  };
+  remoteFileDropRequest: {
+    topic: string;
+    kind: string;
+    fields: string[];
+    optionalFields: string[];
+    pointFields: string[];
+    pointRange: { min: number; max: number };
+    absentPointDestination: string;
+    vectors: Array<{ name: string; valid: boolean; body: Record<string, unknown> }>;
   };
   remoteControlPacketPolicy: Array<{
     packet: string;
@@ -946,8 +957,43 @@ test('remote-control packet policy pins reliability, destination, and authority'
     { packet: 'text', reliability: 'reliable', destination: 'host', authority: 'authenticatedController' },
     { packet: 'copyRequest', reliability: 'reliable', destination: 'host', authority: 'authenticatedController' },
     { packet: 'clipboardTextStream', reliability: 'reliable', destination: 'targetParticipant', authority: 'authenticatedRemoteControlGrant' },
+    { packet: 'fileDropRequest', reliability: 'reliable', destination: 'host', authority: 'authenticatedRemoteControlGrant' },
+    { packet: 'fileDropAnswer', reliability: 'reliable', destination: 'controller', authority: 'authenticatedHost' },
+    { packet: 'fileDropStream', reliability: 'reliable', destination: 'host', authority: 'authenticatedRemoteControlGrant' },
+    { packet: 'filePullOffer', reliability: 'reliable', destination: 'controller', authority: 'authenticatedHost' },
+    { packet: 'filePullFetch', reliability: 'reliable', destination: 'host', authority: 'authenticatedRemoteControlGrant' },
+    { packet: 'filePullRevoke', reliability: 'reliable', destination: 'host', authority: 'authenticatedRemoteControlGrant' },
+    { packet: 'filePullStream', reliability: 'reliable', destination: 'controller', authority: 'authenticatedHost' },
+    { packet: 'fileDropResult', reliability: 'reliable', destination: 'controller', authority: 'authenticatedHost' },
+    { packet: 'filePullCancel', reliability: 'reliable', destination: 'host', authority: 'authenticatedRemoteControlGrant' },
+    { packet: 'fileTransferAckToController', reliability: 'reliable', destination: 'controller', authority: 'authenticatedHost' },
+    { packet: 'fileTransferAckToHost', reliability: 'reliable', destination: 'host', authority: 'authenticatedController' },
     { packet: 'redundantInputBundle', reliability: 'lossy', destination: 'host', authority: 'authenticatedController' },
   ]);
+});
+
+test('native file-transfer topic is pinned and unknown to web peers', () => {
+  assert.equal(contractFixture.topics.remoteFileTransfer, 'petal.remote-control.file-transfer');
+});
+
+test('file-drop request: the drop point is optional, normalized, and never required', () => {
+  const contract = contractFixture.remoteFileDropRequest;
+  assert.equal(contract.topic, contractFixture.topics.remoteFileTransfer);
+  assert.deepEqual(contract.fields, ['files', 'operationId', 'point']);
+  assert.deepEqual(contract.optionalFields, ['point']);
+  assert.deepEqual(contract.pointFields, ['x', 'y']);
+  assert.deepEqual(contract.pointRange, { min: 0, max: 1 });
+  assert.equal(contract.absentPointDestination, 'downloads');
+  assert.deepEqual(
+    contract.vectors.map((vector) => [vector.name, vector.valid]),
+    [['without-point', true], ['with-point', true], ['point-outside-the-video', false]],
+  );
+  for (const vector of contract.vectors) {
+    const { point } = vector.body as { point?: { x: number; y: number } };
+    const inRange = point === undefined || [point.x, point.y].every((v) => v >= 0 && v <= 1);
+    assert.equal(inRange, vector.valid, vector.name);
+    assert.ok(Object.keys(vector.body).every((key) => contract.fields.includes(key)), vector.name);
+  }
 });
 
 test('remote-control fixture pins representative variant payloads', () => {

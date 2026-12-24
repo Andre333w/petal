@@ -67,6 +67,11 @@ That's it. Petal is notarized, so macOS opens it without any Gatekeeper warnings
   screen (**Ask me each time**; switch to **Allow automatically** or **Off** in
   Settings). See
   [`docs/remote-control-trust-model.md`](docs/remote-control-trust-model.md).
+- **File transfer while you control** (Windows) — drop files onto a shared
+  window to send them, or press `Ctrl+C` on files there and paste them on your
+  own computer. The sharer approves each batch, or turns on **Free file
+  transfer** for that share. Up to 100 files, 512 MB each, 2 GB at once; no
+  folders yet.
 - **AI chat on a shared window** (opt-in) — anyone in the meeting can open a
   live Gemini session about a window being shared: it sees the window, hears
   the room over push-to-talk, and can act on the window only with the

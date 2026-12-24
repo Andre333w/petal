@@ -34,8 +34,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Accessibility::UIA_ListItemControlTypeId;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, IFolderView, IPersistFolder2, IShellBrowser, IShellWindows, IWebBrowserApp,
-    SHGetKnownFolderPath, SHGetNameFromIDList, SID_STopLevelBrowser, ShellWindows, KF_FLAG_DEFAULT,
-    SIGDN_FILESYSPATH,
+    SHGetKnownFolderPath, SHGetNameFromIDList, SHGetSettings, SID_STopLevelBrowser, ShellWindows,
+    KF_FLAG_DEFAULT, SHELLFLAGSTATE, SIGDN_FILESYSPATH, SSF_SHOWEXTENSIONS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
@@ -181,6 +181,15 @@ fn item_name_at(point: (i32, i32), pid: u32) -> Option<String> {
     .ok()
 }
 
+/// Explorer's "hide extensions for known file types".
+fn extensions_are_hidden() -> bool {
+    const SHOW_EXTENSIONS_BIT: i32 = 1 << 1;
+    let mut state = SHELLFLAGSTATE::default();
+    unsafe { SHGetSettings(&mut state, SSF_SHOWEXTENSIONS.0) };
+    let flags = state._bitfield;
+    flags & SHOW_EXTENSIONS_BIT == 0
+}
+
 /// Frame of the share in screen pixels, and whether it is a single-window share.
 fn share_geometry(
     window_id: u32,
@@ -269,7 +278,9 @@ fn resolve_inner(
                         // An icon that may be a file goes to the open folder.
                         item = run_with_deadline(deadline, move || {
                             item_name_at((px, py), pid)
-                                .filter(|name| !a_file_may_show_as(&current, name))
+                                .filter(|name| {
+                                    !a_file_may_show_as(&current, name, extensions_are_hidden())
+                                })
                         });
                     }
                 }

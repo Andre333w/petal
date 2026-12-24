@@ -924,7 +924,7 @@ pub(crate) fn apply_free_file_transfer(
     {
         // Only the sharer may switch the questions off. A controller's click on
         // a Petal window is a real click, so refuse right after one.
-        if enabled && crate::windows_remote_control::petal_was_just_pressed_remotely() {
+        if enabled && crate::windows_remote_control::petal_was_just_used_remotely() {
             log::info!(
                 "file-transfer: free transfer for window {window_id} not turned on: remote input"
             );

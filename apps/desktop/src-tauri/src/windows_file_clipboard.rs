@@ -17,6 +17,7 @@
 //! hang. The rules are in the pure module; this file is only the COM shell.
 //! Logs carry counts and closed reason codes, never names.
 
+use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
@@ -64,21 +65,68 @@ enum Command {
     },
     /// Clear our object from the clipboard (only if still ours); None = any.
     Clear(Option<String>),
-    /// Is the object of this offer the clipboard right now?
-    AskCurrent {
-        offer_id: String,
-        reply: Sender<bool>,
-    },
+}
+
+/// Is the object of this offer the clipboard right now?
+struct Question {
+    offer_id: String,
+    reply: Sender<bool>,
 }
 
 struct StaThread {
     tx: Sender<Command>,
+    ask: Sender<Question>,
     thread_id: u32,
 }
 
 fn sta() -> &'static Mutex<Option<StaThread>> {
     static S: OnceLock<Mutex<Option<StaThread>>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(None))
+}
+
+thread_local! {
+    /// On the clipboard thread only: open questions and what it last published.
+    /// Apart from the commands, so a waiting read can answer them too.
+    static QUESTIONS: RefCell<Option<Receiver<Question>>> = const { RefCell::new(None) };
+    static PUBLISHED_HERE: RefCell<Option<(String, IDataObject)>> = const { RefCell::new(None) };
+}
+
+fn answer_questions() {
+    QUESTIONS.with_borrow(|questions| {
+        let Some(questions) = questions else {
+            return;
+        };
+        while let Ok(question) = questions.try_recv() {
+            let ours = PUBLISHED_HERE.with_borrow(|published| {
+                published
+                    .as_ref()
+                    .is_some_and(|(id, data)| *id == question.offer_id && is_current(data))
+            });
+            let _ = question.reply.send(ours);
+        }
+    });
+}
+
+/// Ask the clipboard thread, if there is one; no answer in time means no.
+fn ask_current(offer_id: &str) -> bool {
+    let (reply, answer) = mpsc::channel();
+    {
+        let guard = sta().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(thread) = guard.as_ref() else {
+            return false;
+        };
+        let question = Question {
+            offer_id: offer_id.to_string(),
+            reply,
+        };
+        if thread.ask.send(question).is_err() {
+            return false;
+        }
+        unsafe {
+            let _ = PostThreadMessageW(thread.thread_id, WM_APP, WPARAM(0), LPARAM(0));
+        }
+    }
+    answer.recv_timeout(ASK_CURRENT_WAIT).unwrap_or(false)
 }
 
 fn send(command: Command, spawn: bool) -> Result<(), &'static str> {
@@ -88,17 +136,18 @@ fn send(command: Command, spawn: bool) -> Result<(), &'static str> {
             return Ok(());
         }
         let (tx, rx) = mpsc::channel();
+        let (ask, questions) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
         std::thread::Builder::new()
             .name("petal-file-clipboard".into())
-            .spawn(move || thread_main(rx, ready_tx))
+            .spawn(move || thread_main(rx, questions, ready_tx))
             .map_err(|_| "clipboard-thread")?;
         let thread_id = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .ok()
             .flatten()
             .ok_or("clipboard-thread")?;
-        *guard = Some(StaThread { tx, thread_id });
+        *guard = Some(StaThread { tx, ask, thread_id });
     }
     let Some(thread) = guard.as_ref() else {
         return Err("clipboard-thread");
@@ -196,6 +245,7 @@ fn recv_pumping<T>(
         unsafe {
             MsgWaitForMultipleObjects(None, false, slice.as_millis().max(1) as u32, QS_ALLINPUT)
         };
+        answer_questions();
         if !pump_messages() {
             // Leave the quit for the thread's own loop.
             unsafe { PostQuitMessage(0) };
@@ -204,7 +254,12 @@ fn recv_pumping<T>(
     }
 }
 
-fn thread_main(rx: Receiver<Command>, ready: Sender<Option<u32>>) {
+fn thread_main(
+    rx: Receiver<Command>,
+    questions: Receiver<Question>,
+    ready: Sender<Option<u32>>,
+) {
+    QUESTIONS.set(Some(questions));
     if unsafe { OleInitialize(None) }.is_err() {
         let _ = ready.send(None);
         return;
@@ -242,12 +297,6 @@ fn thread_main(rx: Receiver<Command>, ready: Sender<Option<u32>>) {
                         }
                     }
                 }
-                Command::AskCurrent { offer_id, reply } => {
-                    let ours = current
-                        .as_ref()
-                        .is_some_and(|c| c.offer_id == offer_id && is_current(&c.data));
-                    let _ = reply.send(ours);
-                }
                 Command::Clear(offer) => {
                     let matches = current
                         .as_ref()
@@ -260,6 +309,12 @@ fn thread_main(rx: Receiver<Command>, ready: Sender<Option<u32>>) {
                 }
             }
         }
+        PUBLISHED_HERE.set(
+            current
+                .as_ref()
+                .map(|c| (c.offer_id.clone(), c.data.clone())),
+        );
+        answer_questions();
         if last_poll.elapsed() >= OWNERSHIP_POLL {
             last_poll = Instant::now();
             if let Some(ours) = current.as_ref() {
@@ -313,15 +368,7 @@ pub(crate) fn still_published(offer_id: &str) -> bool {
         return true;
     }
     // The number moved: replaced, or only rendered? Only OLE can tell.
-    let (reply, answer) = mpsc::channel();
-    let asked = send(
-        Command::AskCurrent {
-            offer_id: offer_id.to_string(),
-            reply,
-        },
-        false,
-    );
-    asked.is_ok() && answer.recv_timeout(ASK_CURRENT_WAIT).unwrap_or(false)
+    ask_current(offer_id)
 }
 
 fn published_matches(published: Option<&(String, u32)>, offer_id: &str, current: Option<u32>) -> bool {

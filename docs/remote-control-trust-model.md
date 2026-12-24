@@ -258,8 +258,8 @@ enabled*.
   options menus. It is off for every new share, held in the native share
   record (so it ends with the share and is never saved), and only the
   sharer's own controls can change it: nothing on the wire sets, requests or
-  reveals it, and it cannot be turned on within 2 s of a controller's press or
-  key on one of Petal's own windows (it can always be turned off). All of them read and write that one record; the meeting window's
+  reveals it, and it cannot be turned on within 2 s of a controller's input
+  (press or release) on one of Petal's own windows (it can always be turned off). All of them read and write that one record; the meeting window's
   switch covers every share that is live at that moment, and turns all of them
   off if any is on. While it is on, the switch is amber and labelled, and the
   collapsed meeting pill and the share's hover tab carry an amber marker. While it is on, a drop and the first fetch of a pull are

@@ -1526,29 +1526,39 @@ fn own_surface_of(hwnd: HWND) -> OwnSurface {
     )
 }
 
-/// How long after a remote press or key on a Petal window the sharer's
+/// How long after remote input on a Petal window the sharer's
 /// controls stay closed to changes that widen what a controller may do.
-const REMOTE_PRESS_ON_PETAL_HOLD: Duration = Duration::from_secs(2);
-static REMOTE_PRESS_ON_PETAL: Mutex<Option<Instant>> = Mutex::new(None);
+const REMOTE_INPUT_ON_PETAL_HOLD: Duration = Duration::from_secs(2);
+static REMOTE_INPUT_ON_PETAL: Mutex<Option<Instant>> = Mutex::new(None);
 
-fn press_is_recent(at: Option<Instant>, now: Instant) -> bool {
-    at.is_some_and(|at| now.saturating_duration_since(at) < REMOTE_PRESS_ON_PETAL_HOLD)
+fn input_is_recent(at: Option<Instant>, now: Instant) -> bool {
+    at.is_some_and(|at| now.saturating_duration_since(at) < REMOTE_INPUT_ON_PETAL_HOLD)
 }
 
-/// Did a controller, not the sharer, just press something in a Petal window?
-pub(crate) fn petal_was_just_pressed_remotely() -> bool {
-    press_is_recent(*REMOTE_PRESS_ON_PETAL.lock_unpoisoned(), Instant::now())
+/// Every real input goes through here, presses and releases alike: controls act
+/// on the release, which may come long after the press.
+fn note_remote_input_on_petal(inputs: &[INPUT]) {
+    let mouse = inputs.iter().any(|input| input.r#type == INPUT_MOUSE);
+    let target = if mouse {
+        cursor_position().map(|(x, y)| unsafe { WindowFromPoint(POINT { x, y }) })
+    } else {
+        Some(unsafe { GetForegroundWindow() })
+    };
+    if target.is_some_and(|hwnd| own_surface_of(hwnd) != OwnSurface::None) {
+        *REMOTE_INPUT_ON_PETAL.lock_unpoisoned() = Some(Instant::now());
+    }
+}
+
+/// Did a controller, not the sharer, just use something in a Petal window?
+pub(crate) fn petal_was_just_used_remotely() -> bool {
+    input_is_recent(*REMOTE_INPUT_ON_PETAL.lock_unpoisoned(), Instant::now())
 }
 
 /// Only the sharer answers the consent panel: a controller must never be able
 /// to press Allow on its own request.
 fn keep_off_consent(surface: OwnSurface) -> Result<(), String> {
     match surface {
-        OwnSurface::None => Ok(()),
-        OwnSurface::Other => {
-            *REMOTE_PRESS_ON_PETAL.lock_unpoisoned() = Some(Instant::now());
-            Ok(())
-        }
+        OwnSurface::None | OwnSurface::Other => Ok(()),
         OwnSurface::Consent => Err("pointer point belongs to another window".to_string()),
     }
 }
@@ -2181,6 +2191,7 @@ fn submit_inputs(inputs: &[INPUT], honor_cancellation: bool) -> Result<(), Strin
     if honor_cancellation && crate::remote_control::injection_was_cancelled() {
         return Err("remote input superseded".to_string());
     }
+    note_remote_input_on_petal(inputs);
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
     if sent == inputs.len() as u32 {
         Ok(())
@@ -3498,9 +3509,9 @@ mod tests {
         assert!(keep_off_consent(OwnSurface::None).is_ok());
 
         let now = Instant::now();
-        assert!(!press_is_recent(None, now));
-        assert!(press_is_recent(Some(now), now + Duration::from_millis(1999)));
-        assert!(!press_is_recent(Some(now), now + REMOTE_PRESS_ON_PETAL_HOLD));
+        assert!(!input_is_recent(None, now));
+        assert!(input_is_recent(Some(now), now + Duration::from_millis(1999)));
+        assert!(!input_is_recent(Some(now), now + REMOTE_INPUT_ON_PETAL_HOLD));
     }
 
     #[test]
@@ -3517,6 +3528,11 @@ mod tests {
             assert!(guard < press, "{name} must check before it presses");
         }
         assert_eq!(body("replay_display").matches("guard_remote_keys()?").count(), 2);
+        // A switch acts on the release, so the note is taken where every input
+        // passes, never only at the press.
+        let submit = body("submit_inputs");
+        assert!(submit.find("note_remote_input_on_petal(inputs)") < submit.find("SendInput(inputs"));
+        assert!(submit.contains("note_remote_input_on_petal(inputs)"));
     }
 
     #[test]

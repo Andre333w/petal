@@ -140,7 +140,8 @@ enabled*.
   before keys on a screen share which window is in front; if it is the
   `control-consent` panel, the press or key is refused as `occluded`.
   Releases still go through, so nothing stays held. Petal's other windows can
-  be operated remotely where they are visible.
+  be operated remotely where they are visible, but for 2 s after such input
+  the share menu does not raise the control mode to full control.
 - **No automatic mode escalation.** Window-share wheel performs a single
   cursor-preserving `SendMessageTimeoutW` route with no fallback when it fails;
   other window routes keep their foreground/point/target gates. A request for

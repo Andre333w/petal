@@ -386,6 +386,14 @@ impl ClipboardBackend for SystemClipboardBackend {
     }
 }
 
+/// Windows counts clipboard changes from 0 at sign-in, so 0 is the normal value
+/// until something is copied for the first time. It is not a missing clipboard:
+/// a Copy made then must still be noticed as a change from 0.
+#[cfg(target_os = "windows")]
+fn windows_sequence(raw: Option<std::num::NonZeroU32>) -> u64 {
+    raw.map_or(0, |value| u64::from(value.get()))
+}
+
 #[cfg(target_os = "windows")]
 struct SystemClipboardBackend;
 
@@ -412,17 +420,13 @@ impl ClipboardBackend for SystemClipboardBackend {
     }
 
     fn sequence(&self) -> Result<u64, ClipboardError> {
-        clipboard_win::seq_num()
-            .map(|sequence| u64::from(sequence.get()))
-            .ok_or(ClipboardError::Unavailable)
+        Ok(windows_sequence(clipboard_win::seq_num()))
     }
 
     fn contents(&self) -> Result<ClipboardContents, ClipboardError> {
         let _clipboard = clipboard_win::Clipboard::new_attempts(CLIPBOARD_OPEN_ATTEMPTS)
             .map_err(|_| ClipboardError::Unavailable)?;
-        let sequence = clipboard_win::seq_num()
-            .map(|value| u64::from(value.get()))
-            .ok_or(ClipboardError::Unavailable)?;
+        let sequence = windows_sequence(clipboard_win::seq_num());
         let has_file_transfer = windows_file_format_available();
         let text = if has_file_transfer {
             None
@@ -549,6 +553,14 @@ mod tests {
             validate_clipboard_contents(&contents).unwrap(),
             contents.text.unwrap()
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_clipboard_untouched_since_sign_in_is_available() {
+        assert_eq!(windows_sequence(None), 0);
+        assert_eq!(windows_sequence(std::num::NonZeroU32::new(5)), 5);
+        assert!(system_clipboard().sequence().is_ok());
     }
 
     #[test]

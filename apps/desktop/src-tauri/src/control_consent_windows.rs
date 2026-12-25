@@ -96,6 +96,11 @@ fn present_position(app: &AppHandle, height: f64) -> tauri::PhysicalPosition<i32
     tauri::PhysicalPosition { x, y }
 }
 
+/// Also puts the panel back on top. The route presents it again every second
+/// while a question waits, so an ordinary topmost window that opened later (a
+/// Petal View frame, a share overlay) covers Allow and Deny for about a second
+/// at most. System layers above topmost, and windows that keep raising
+/// themselves, can still cover it.
 fn show_without_activate(window: &tauri::WebviewWindow) -> Result<(), String> {
     // Dismissal makes the singleton click-through before hiding it; restore
     // interactivity only for the next visible consent card.
@@ -107,7 +112,7 @@ fn show_without_activate(window: &tauri::WebviewWindow) -> Result<(), String> {
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
             hwnd,
-            None,
+            Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
             0,
             0,
             0,
@@ -115,8 +120,7 @@ fn show_without_activate(window: &tauri::WebviewWindow) -> Result<(), String> {
             windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW
                 | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
                 | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
-                | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
         )
         .map_err(|error| format!("show consent panel without activation failed: {error}"))
     }

@@ -421,6 +421,11 @@
     // transparent so desktop pixels remain visible inside the boundary.
     (/^\/(compositor|hover-tab|share-border|menubar-popover|share-notice|control-consent|region-window)([/.]|$)/).test(routePath)
   );
+
+  // The consent panel is barely taller than its question, so a toast drawn in
+  // that webview lands on top of Allow and Deny. The main window still shows
+  // it.
+  const isConsentPanel = $derived(/^\/control-consent([/.]|$)/.test(routePath));
 </script>
 
 <svelte:head>
@@ -469,7 +474,9 @@
     {/if}
   </div>
 {:else}
-  <ToastHost />
+  {#if !isConsentPanel}
+    <ToastHost />
+  {/if}
   <div class="route-surface">
     {#key routeRemountKey}
       {@render children()}

@@ -87,6 +87,26 @@ export function remoteControlFeedbackTitle(
   return REMOTE_CONTROL_FEEDBACK_DETAIL[status] ?? (message || 'Remote control is not available right now.');
 }
 
+/** The sharer sees the notice below at most this often per shared window. */
+export const SHARER_FOREGROUND_NOTICE_INTERVAL_MS = 10_000;
+
+/** What to tell the sharer when Windows refused to bring the shared window to
+ * the front, so a remote click was lost; null when there is nothing to say.
+ * Only the sharer can fix that, with one click. The same status also reaches
+ * the controller, but there it names the window's owner. `lastShownAt` maps a
+ * window to the time of its last notice and is updated when one is due. */
+export function sharerForegroundNotice(
+  status: Pick<RemoteControlStatus, 'status' | 'windowId' | 'ownerIdentity'>,
+  lastShownAt: Map<number, number>,
+  now: number
+): string | null {
+  if (status.status !== 'notForeground' || status.ownerIdentity) return null;
+  const last = lastShownAt.get(status.windowId);
+  if (last !== undefined && now - last < SHARER_FOREGROUND_NOTICE_INTERVAL_MS) return null;
+  lastShownAt.set(status.windowId, now);
+  return "Remote input didn't reach your shared window. Click it once to bring it to the front.";
+}
+
 /** Below this width the remote window header collapses its status chip to an
  * icon-only dot (RemoteWindowHeader.svelte `@container (max-width: 720px)`).
  * The control overlay spans the same width as the header. */

@@ -52,6 +52,7 @@
   } from '#lib/data/launchLocation.js';
   import { openPrivacySettings } from '#lib/data/permissions.js';
   import { shareErrorDisplay } from '#lib/data/shareErrors.js';
+  import { sharerForegroundNotice } from '#lib/remoteControlFeedback.js';
   import { streamEndedMessage } from '#lib/data/liveStream.js';
   import { clearUpdateStatus, updateStatus } from '#lib/stores/updateStatus.svelte.js';
   import { setToastHostVisible } from '#lib/stores/toastHost.svelte.js';
@@ -292,6 +293,7 @@
   // Open the Accessibility pane once (the native side also prompts) and show a
   // toast explaining why control isn't working.
   let openedAccessibilitySettings = false;
+  const foregroundNoticeShownAt = new Map<number, number>();
   function handleRemoteControlStatus(status: RemoteControlStatus) {
     switch (status.status) {
       case 'accessibilityDenied':
@@ -304,6 +306,14 @@
       case 'textTruncated':
         show({ variant: 'degraded', message: status.message, autoDismiss: true });
         break;
+      case 'notForeground': {
+        // This can repeat with every remote click, so it never replaces an
+        // unanswered question or an ambient status.
+        if (visible && (action || !dismissible)) break;
+        const notice = sharerForegroundNotice(status, foregroundNoticeShownAt, Date.now());
+        if (notice) show({ variant: 'degraded', message: notice, autoDismiss: true });
+        break;
+      }
     }
   }
 

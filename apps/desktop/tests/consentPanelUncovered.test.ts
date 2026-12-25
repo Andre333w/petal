@@ -14,8 +14,8 @@ test('the root layout draws no toast in the consent panel', () => {
   const pattern = layout.match(/const isConsentPanel = \$derived\(\/(.+)\/\.test\(routePath\)\);/);
   assert.ok(pattern, 'isConsentPanel not found');
   const isConsentPanel = new RegExp(pattern[1]);
-  // The panel loads the prerendered file, so the path can end in ".html".
-  for (const path of ['/control-consent', '/control-consent.html', '/control-consent/']) {
+  // routePath has already lost the ".html" of the prerendered file.
+  for (const path of ['/control-consent', '/control-consent/']) {
     assert.ok(isConsentPanel.test(path), path);
   }
   for (const path of ['/main', '/meeting/room-1', '/window-picker', '/share-notice', '/compositor/control.html']) {

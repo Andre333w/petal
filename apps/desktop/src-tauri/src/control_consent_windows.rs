@@ -97,8 +97,10 @@ fn present_position(app: &AppHandle, height: f64) -> tauri::PhysicalPosition<i32
 }
 
 /// Also puts the panel back on top. The route presents it again every second
-/// while a question waits, so a topmost window that opened later (a Petal View
-/// frame, a share overlay, another app) cannot stay over Allow and Deny.
+/// while a question waits, so an ordinary topmost window that opened later (a
+/// Petal View frame, a share overlay) covers Allow and Deny for about a second
+/// at most. System layers above topmost, and windows that keep raising
+/// themselves, can still cover it.
 fn show_without_activate(window: &tauri::WebviewWindow) -> Result<(), String> {
     // Dismissal makes the singleton click-through before hiding it; restore
     // interactivity only for the next visible consent card.
